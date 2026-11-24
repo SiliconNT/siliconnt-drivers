@@ -602,13 +602,18 @@ static bool run_command(PANS_ADAPTER a, const struct ans_scsi_admin *ad, bool io
     int r;
 
     ans_log_add(ANS_LC_WORKER_COMMANDS, 1);
-    if (ad->bytes > ANS_BOUNCE_BYTES || !a->bounce ||
-        (ad->to_device && (ULONGLONG)ad->buf_offset + ad->bytes > len)) {
+    if (ad->bytes > ANS_BOUNCE_BYTES || !a->bounce) {
         ans_log_add(ANS_LC_WORKER_FAILED, 1);
         return false;
     }
-    if (ad->bytes && ad->to_device)
-        copy_bytes(a->bounce, buf + ad->buf_offset, ad->bytes);
+    /*
+     * What the request has. A WRITE BUFFER longer than its request goes out as stornvme
+     * sends it: the controller takes the rest from what the bounce buffer holds, as
+     * stornvme's takes it from wherever its PRPs point (findings/0092).
+     */
+    if (ad->bytes && ad->to_device && ad->buf_offset < len)
+        copy_bytes(a->bounce, buf + ad->buf_offset,
+                   ad->bytes < len - ad->buf_offset ? ad->bytes : len - ad->buf_offset);
     seg.addr = (uint64_t)a->bounce_pa.QuadPart;
     /*
      * A command whose opcode says it moves data gets at least one page, as stornvme always

@@ -20,7 +20,9 @@
  *          reported, not fixed here. Printed and counted, it does not fail the run.
  *
  * Buffers are allocated to the exact size the code is told, so AddressSanitizer sees any
- * access past them.
+ * access past them. Where stornvme reads or writes past the request and the code does as
+ * it does (findings/0092), a test sets g_slack: buffers then have that much more memory
+ * under them, filled with SLACK_FILL, and the test checks what was read or written there.
  *
  *   host_test            run everything
  *   host_test <name>     run the tests whose name contains <name>
@@ -72,17 +74,24 @@ static int g_prints = 40; /* failure lines the sweeps may still print */
 /* ------------------------------------------------------------------------------- */
 /* Helpers                                                                           */
 
-/* A block of exactly n bytes, filled with fill. */
+#define SLACK      0x1100u /* past the longest UNMAP stornvme reads: 8 + 256 x 16 bytes */
+#define SLACK_FILL 0xcd
+
+static uint32_t g_slack; /* set by a test; 0 again before the next */
+
+/* A block of n bytes, filled with fill; g_slack more bytes of SLACK_FILL under it. */
 static uint8_t *mem(uint32_t n, uint8_t fill)
 {
-    uint8_t *p = malloc(n);
+    uint8_t *p = malloc((size_t)n + g_slack);
 
-    if (!p && n) {
+    if (!p && n + g_slack) {
         printf("out of memory\n");
         exit(2);
     }
     if (n)
         memset(p, fill, n);
+    if (g_slack)
+        memset(p + n, SLACK_FILL, g_slack);
     return p;
 }
 
@@ -1147,6 +1156,7 @@ static void test_scsi_unmap(void)
     uint32_t len;
     uint8_t *b;
 
+    g_slack = SLACK; /* descriptors are read past the parameters, as stornvme reads them */
     fixture();
     /*
      * As stornvme (sub_14000aee0): every descriptor goes into the caller's array as it is,
@@ -1219,10 +1229,12 @@ static void test_scsi_unmap(void)
     unmap(0, 0, b, len, g_ranges, ANS_MAX_RANGES, &r);
     CHECK(r.action == ANS_SCSI_UNMAP && r.nranges == 2 && g_ranges[1].lba == 9 &&
           g_ranges[1].blocks == 3);
-    /* more descriptors than the parameters hold */
+    /* more descriptors than the parameters hold: read past them, as stornvme reads them */
     bset16(b + 2, 64);
     unmap(0, 0, b, len, g_ranges, ANS_MAX_RANGES, &r);
-    CHECK(refused(&r, ANS_SRB_BAD_SRB_BLOCK_LENGTH, 0x24));
+    CHECK(r.action == ANS_SCSI_UNMAP && r.nranges == 4 && g_ranges[1].lba == 9 &&
+          g_ranges[2].lba == 0xcdcdcdcdcdcdcdcdull && g_ranges[2].blocks == 0xcdcdcdcdu &&
+          g_ranges[3].lba == 0xcdcdcdcdcdcdcdcdull && g_ranges[3].blocks == 0xcdcdcdcdu);
     /* more than the caller has room for */
     bset16(b + 2, 32);
     ranges = malloc(sizeof(*ranges));
@@ -1244,6 +1256,13 @@ static void test_scsi_unmap(void)
     b = unmap_params(257, lba, count, &len);
     unmap(0, 0, b, len, ranges, 256, &r);
     CHECK(refused(&r, ANS_SRB_BAD_SRB_BLOCK_LENGTH, 0x24));
+    free(b);
+    /* 256 said, one given: all 256 taken, 255 of them from past the parameters */
+    b = unmap_params(1, lba, count, &len);
+    bset16(b + 2, 256 * 16);
+    unmap(0, 0, b, len, ranges, 256, &r);
+    CHECK(r.action == ANS_SCSI_UNMAP && r.nranges == 256 && ranges[0].lba == 1000 &&
+          ranges[255].lba == 0xcdcdcdcdcdcdcdcdull && ranges[255].blocks == 0xcdcdcdcdu);
     free(b);
     free(ranges);
 }
@@ -1811,10 +1830,10 @@ static void test_scsi_write_buffer(void)
     download_cdb(cdb, 0x2000, 0xffe);
     lun(0, cdb, 10, D_OUT, b, 0x1000, &r);
     CHECK(refused(&r, ANS_SRB_INVALID_REQUEST, 0x24));
-    /* more than the request carries: refused rather than read past the buffer */
+    /* more than the request carries: sent, as stornvme sends it (0x140020558) */
     download_cdb(cdb, 0, 0x1000);
     lun(0, cdb, 10, D_OUT, b, 0x800, &r);
-    CHECK(refused(&r, ANS_SRB_INVALID_REQUEST, 0x24));
+    CHECK(admin_is(&r, 0x11, 0, 0x3ff, 0, 0x1000, true) && r.admin.buf_offset == 0);
     /* stornvme sends a length of 0 on (NUMD FFFFFFFFh); so does the driver (user's decision) */
     download_cdb(cdb, 0, 0);
     lun(0, cdb, 10, D_OUT, b, 0x1000, &r);
@@ -2057,25 +2076,31 @@ static void test_scsi_security(void)
     lun_done(0, cdb, 12, b, 512, &c, d, &r);
     CHECK(good_len(&r, 512) && memcmp(b, d, 512) == 0);
     free(b);
-    /* into a smaller buffer: what fits */
+    /* a smaller buffer than the length: 06h, as stornvme answers it */
     b = mem(256, 0xee);
     lun(0, cdb, 12, D_IN, b, 256, &r);
-    CHECK(admin_is(&r, 0x82, 0, 0xef123400u, 512, 512, false));
-    lun_done(0, cdb, 12, b, 256, &c, d, &r);
-    CHECK(good_len(&r, 256) && memcmp(b, d, 256) == 0);
+    CHECK(refused(&r, ANS_SRB_INVALID_REQUEST, 0x24));
     free(b);
     free(d);
-    /* INC_512 */
+    /* INC_512, in 32 bits: 800000h blocks is a length of 0 */
+    b = mem(1024, 0xee);
     security_cdb(cdb, true, 0x80, 2);
-    lun(0, cdb, 12, D_IN, NULL, 0, &r);
+    lun(0, cdb, 12, D_IN, b, 1024, &r);
     CHECK(admin_is(&r, 0x82, 0, 0xef123400u, 1024, 1024, false));
+    lun(0, cdb, 12, D_IN, b, 1023, &r);
+    CHECK(refused(&r, ANS_SRB_INVALID_REQUEST, 0x24));
     security_cdb(cdb, true, 0x80, 0x800000);
     lun(0, cdb, 12, D_IN, NULL, 0, &r);
-    CHECK(refused(&r, ANS_SRB_BAD_SRB_BLOCK_LENGTH, 0x24));
-    /* more than one command carries */
+    CHECK(admin_is(&r, 0x82, 0, 0xef123400u, 0, 0, false));
+    free(b);
+    /* more than one command carries: no limit of its own, as in stornvme */
+    b = mem(MAX_XFER + 4, 0xee);
     security_cdb(cdb, true, 0, MAX_XFER + 4);
+    lun(0, cdb, 12, D_IN, b, MAX_XFER + 4, &r);
+    CHECK(admin_is(&r, 0x82, 0, 0xef123400u, MAX_XFER + 4, MAX_XFER + 4, false));
     lun(0, cdb, 12, D_IN, NULL, 0, &r);
-    CHECK(refused(&r, ANS_SRB_BAD_SRB_BLOCK_LENGTH, 0x24));
+    CHECK(refused(&r, ANS_SRB_INVALID_REQUEST, 0x24));
+    free(b);
     /* nothing */
     security_cdb(cdb, true, 0, 0);
     lun(0, cdb, 12, D_IN, NULL, 0, &r);
@@ -2091,7 +2116,7 @@ static void test_scsi_security(void)
     CHECK(good_nolen(&r));
     security_cdb(cdb, false, 0, 1024);
     lun(0, cdb, 12, D_OUT, b, 512, &r);
-    CHECK(refused(&r, ANS_SRB_BAD_SRB_BLOCK_LENGTH, 0x24));
+    CHECK(refused(&r, ANS_SRB_INVALID_REQUEST, 0x24));
     /* a LUN without a namespace takes both */
     security_cdb(cdb, false, 0, 512);
     scsi(NULL, 4, cdb, 12, D_OUT, b, 512, &r);
@@ -2211,7 +2236,9 @@ static const char *reply_problem(const struct ans_scsi_reply *r, uint8_t op,
         case ANS_SCSI_ADMIN:
             if (r->admin.bytes > 2u * 1024u * 1024u)
                 return "an admin command larger than 2 MiB";
-            if (r->admin.to_device && (uint64_t)r->admin.buf_offset + r->admin.bytes > len)
+            /* WRITE BUFFER goes out longer than its request, as stornvme sends it */
+            if (r->admin.to_device && (uint64_t)r->admin.buf_offset + r->admin.bytes > len &&
+                op != 0x3b)
                 return "admin data taken from past the buffer";
             return NULL;
         default:
@@ -2285,6 +2312,8 @@ static void sweep_count(const char *p, uint32_t op, uint32_t cdb_len, uint32_t l
 static void test_scsi_sweep(void)
 {
     static const uint32_t lens[10] = {0, 1, 8, 12, 18, 24, 64, 255, 512, 4096};
+
+    g_slack = SLACK;
     static const uint32_t cdb_lens[4] = {6, 10, 12, 16};
     static const uint32_t flag_set[4] = {0, D_IN, D_OUT, D_IN | D_OUT};
 
@@ -2342,6 +2371,7 @@ static void test_scsi_fuzz(void)
                                     4096, 8192};
     static const uint32_t flag_set[4] = {0, D_IN, D_OUT, D_IN | D_OUT};
 
+    g_slack = SLACK;
     for (uint32_t it = 0; it < 60000; it++) {
         uint32_t op = (rnd() & 3) ? (uint32_t)ops[rnd() % sizeof(ops)] : (rnd() & 0xff);
         uint32_t cl = 6 + rnd() % 11;
@@ -3077,6 +3107,11 @@ static void test_proto_feature(void)
     proto_lun(0, b, len, &r);
     CHECK(answered(&r, ANS_SRB_INVALID_REQUEST));
     free(b);
+    /* longer than one command: no limit of its own, as in stornvme (0x140021260) */
+    b = query(5, 0xc1, 0, MAX_XFER + 8, &len);
+    proto_lun(0, b, len, &r);
+    CHECK(command_is(&r, 0x0a, 1, 0xc1, 0, MAX_XFER + 8, 0x68, false));
+    free(b);
     /* not run, or failed */
     b = query(3, 0x0c, 0, 0x100, &len);
     proto_lun(0, b, len, &r);
@@ -3175,6 +3210,11 @@ static void test_proto_setproto(void)
     set32(b + 0x2c, 0x10);
     proto_lun(2, b, len, &r);
     CHECK(answered(&r, ANS_SRB_INVALID_REQUEST));
+    free(b);
+    /* longer than one command: no limit of its own, as in stornvme (0x140023458) */
+    b = setproto(5, 0xc2, 0, MAX_XFER + 8, &len);
+    proto_lun(2, b, len, &r);
+    CHECK(command_is(&r, 0x09, 3, 0xc2, 0, MAX_XFER + 8, 0x68, true));
     free(b);
     /* shorter than 64h; less than 40h before the data */
     b = ioctl_buf(0x63, "SETPROTO", SET_PROPERTY);
@@ -3278,7 +3318,13 @@ static void test_proto_temperature(void)
     free(b);
     fixture();
 
-    /* room for entry 0 only: the count says four, nothing is written past the buffer */
+    /*
+     * Room for entry 0 only, the count says four: as stornvme, entry 1 is written too
+     * (28h + 16 fits 44h) and ends 10h bytes past the buffer; entry 2 is not (48h does
+     * not fit); the thresholds of entries 0 and 1 follow, entry 1's past the buffer. No
+     * WCTEMP here: sensor 0's under-temperature threshold is not read.
+     */
+    g_slack = SLACK;
     b = ioctl_buf(0x44, "TEMPERAT", QUERY_PROPERTY);
     proto_lun(0, b, 0x44, &r);
     set16(h + 0xc8, 310);
@@ -3286,10 +3332,22 @@ static void test_proto_temperature(void)
     c = done_with(0, 0, 0);
     proto_done(0, false, b, 0x44, &c, h, &r);
     CHECK(get16(b + 0x28) == 4 && get32(b + 0x20) == 0x58 && get16(b + 0x36) == 38);
-    for (uint32_t k = 0; k < 7 && !r.complete; k++)
-        proto_done(0, false, b, 0x44, &c, h, &r);
-    CHECK(answered(&r, ANS_SRB_SUCCESS));
+    CHECK(get16(b + 0x44) == 1 && get16(b + 0x46) == 37 && get32(b + 0x48) == 0x80008000u &&
+          all_are(b + 0x4c, 8, SLACK_FILL) && all_are(b + 0x54, 0x20, SLACK_FILL));
+    {
+        uint32_t steps = 0;
+        for (; steps < 7 && !r.complete; steps++) {
+            c = done_with(0, 0x150 + steps, 0);
+            proto_done(0, false, b, 0x44, &c, h, &r);
+        }
+        CHECK(answered(&r, ANS_SRB_SUCCESS) && steps == 3);
+    }
+    /* entry 1: over 151h, under 152h, both changeable, EventGenerated; entry 2 untouched */
+    CHECK(get16(b + 0x48) == 0x151 - 273 && get16(b + 0x4a) == 0x152 - 273 && b[0x4c] == 1 &&
+          b[0x4d] == 1 && b[0x4e] == 1 && b[0x4f] == SLACK_FILL &&
+          all_are(b + 0x54, 0x20, SLACK_FILL));
     free(b);
+    g_slack = 0;
     /* sensor 8: nine entries */
     b = ioctl_buf(len, "TEMPERAT", QUERY_PROPERTY);
     proto_lun(0, b, len, &r);
@@ -3600,12 +3658,31 @@ static void test_proto_firmware_info(void)
     free(b);
     fixture();
     /*
-     * stornvme checks 16 x (SlotCount + 1) bytes for both layouts and so writes a
-     * version 2 slot past the buffer; the code asks for the room the slots take.
+     * stornvme asks 16 x (i + 2) bytes for slot i in both layouts, so a version 2 slot
+     * (24 bytes) is written past the buffer; the code does the same.
      */
+    g_slack = SLACK;
     b = get_info(2, 0x18, 0x20, log, &r, &len);
-    CHECK(fw_answered(&r, b, ANS_SRB_SUCCESS, 5) && get32(b + 0x30) == 0x30);
+    o = b + FW_DATA;
+    CHECK(fw_answered(&r, b, ANS_SRB_SUCCESS, 0) && get32(b + 0x30) == 0x20 && o[24] == 1 &&
+          o[25] == 0 && memcmp(o + 32, "2000.1.0", 8) == 0 && o[40] == SLACK_FILL);
     free(b);
+    /* three slots in 30h bytes: slot 1 asks 30h, slot 2 40h: RC 5, room for 16 x 4 */
+    g_info.frmw = 6;
+    b = get_info(2, 0x18, 0x30, log, &r, &len);
+    o = b + FW_DATA;
+    CHECK(fw_answered(&r, b, ANS_SRB_SUCCESS, 5) && get32(b + 0x30) == 0x40 && o[9] == 3 &&
+          o[24] == 1 && o[48] == 2 && memcmp(o + 56, "1999.9.9", 8) == 0 &&
+          o[64] == SLACK_FILL);
+    free(b);
+    /* the same in version 1: slots of 16 bytes, so nothing past the buffer */
+    b = get_info(1, 0x10, 0x30, log, &r, &len);
+    o = b + FW_DATA;
+    CHECK(fw_answered(&r, b, ANS_SRB_SUCCESS, 5) && get32(b + 0x30) == 0x40 && o[16] == 1 &&
+          o[32] == 2 && o[48] == SLACK_FILL);
+    free(b);
+    fixture();
+    g_slack = 0;
     /* version 2 with a small size, or less than 24 bytes */
     b = get_info(2, 0x17, 0x30, log, &r, &len);
     CHECK(fw_answered(&r, b, ANS_SRB_BAD_SRB_BLOCK_LENGTH, 3));
@@ -4081,8 +4158,10 @@ static void test_proto_command(void)
     CHECK(pc_refused(b, len));
     set32(b + 0x18, 0x40);
     CHECK(pc_taken(b, len));
-    /* the command itself not in the buffer */
-    CHECK(pc_refused(b, 0x60));
+    /* the command read past a buffer of 54h-8Fh bytes, as stornvme reads it (0x14001ff30) */
+    CHECK(pc_taken(b, 0x60) && pc_taken(b, 0x54) && pc_refused(b, 0x53));
+    pc_run(&g_ns[0], 1, b, 0x54, &r);
+    CHECK(!r.complete && r.cmd.cmd.cdw10 == 0x10 && r.cmd.cmd.cdw15 == 0x15);
     /* CommandSpecific 1 or 2 */
     set32(b + 0x38, 0);
     CHECK(pc_refused(b, len));
@@ -4178,6 +4257,7 @@ static void test_proto_fuzz(void)
 {
     static const int statuses[8] = {0, 0, 0, 0x002, 0x106, 0x10b, 0x110, 0x206};
 
+    g_slack = SLACK;
     for (uint32_t it = 0; it < 30000; it++) {
         uint32_t kind = rnd() % 8, len = 0, room = 0;
         uint32_t l = rnd() % 3;
@@ -4725,6 +4805,7 @@ int main(int argc, char **argv)
 
         if (filter && !strstr(g_tests[i].name, filter))
             continue;
+        g_slack = 0;
         g_tests[i].fn();
         ran++;
         printf("%s %s\n", g_failures == before ? "ok  " : "FAIL", g_tests[i].name);

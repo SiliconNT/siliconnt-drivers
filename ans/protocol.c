@@ -439,11 +439,8 @@ static void query_feature(const struct ans_scsi_ctrl *ctrl, uint32_t lun_nsid, b
         return;
     }
     if (type == DT_FEATURE_EX) {
-        if (!ex_nsid(adapter, rd32(buf + PS_SUBVALUE5), lun_nsid, &nsid)) {
-            answer(reply, ANS_SRB_INVALID_REQUEST);
-            return;
-        }
         bytes = dlen;
+        nsid = 0;
     } else {
         switch (fid) {
             case 0x01: case 0x02: case 0x03: case 0x05: case 0x06: case 0x08: case 0x09:
@@ -471,10 +468,15 @@ static void query_feature(const struct ans_scsi_ctrl *ctrl, uint32_t lun_nsid, b
         answer(reply, ANS_SRB_BAD_SRB_BLOCK_LENGTH);
         return;
     }
-    if (bytes > max_xfer(ctrl)) {
-        answer(reply, ANS_SRB_BAD_SRB_BLOCK_LENGTH);
+    /* the "Ex" namespace after the data, as stornvme (0x140021260) */
+    if (type == DT_FEATURE_EX && !ex_nsid(adapter, rd32(buf + PS_SUBVALUE5), lun_nsid, &nsid)) {
+        answer(reply, ANS_SRB_INVALID_REQUEST);
         return;
     }
+    /*
+     * No limit of its own on the length: stornvme takes a DMA buffer that long and answers
+     * 04h if it gets none; a command larger than the bounce buffer ends the same way.
+     */
     command(reply, P_DATA, OP_GET_FEATURES, nsid, req, sub, bytes, PS_BASE + off, false);
     if (type == DT_FEATURE_EX) {
         reply->cmd.cmd.cdw12 = rd32(buf + PS_SUBVALUE2);
@@ -536,6 +538,7 @@ static void set_protocol(const struct ans_scsi_ctrl *ctrl, uint32_t lun_nsid, bo
     uint32_t off, dlen, type, req, fid, bytes, nsid;
     uint64_t end;
 
+    (void)ctrl;
     if (len < 0x64) {
         answer(reply, ANS_SRB_BAD_SRB_BLOCK_LENGTH);
         return;
@@ -572,11 +575,12 @@ static void set_protocol(const struct ans_scsi_ctrl *ctrl, uint32_t lun_nsid, bo
         return;
     }
     if (type == DT_FEATURE_EX) {
-        if (fid < 0xc0 || !ex_nsid(adapter, rd32(buf + PS_SUBVALUE5), lun_nsid, &nsid)) {
+        if (fid < 0xc0) {
             answer(reply, ANS_SRB_INVALID_REQUEST);
             return;
         }
         bytes = dlen;
+        nsid = 0;
     } else if (fid == 0x10) {
         bytes = 0; nsid = 0xffffffffu;
     } else if (fid == 0x81) {
@@ -587,8 +591,13 @@ static void set_protocol(const struct ans_scsi_ctrl *ctrl, uint32_t lun_nsid, bo
         answer(reply, ANS_SRB_INVALID_REQUEST);
         return;
     }
-    if (bytes && (off < 0x40 || dlen < bytes || bytes > max_xfer(ctrl))) {
+    if (bytes && (off < 0x40 || dlen < bytes)) {
         answer(reply, ANS_SRB_BAD_SRB_BLOCK_LENGTH);
+        return;
+    }
+    /* as in query_feature(): the "Ex" namespace after the data, no limit of its own (0x23458) */
+    if (type == DT_FEATURE_EX && !ex_nsid(adapter, rd32(buf + PS_SUBVALUE5), lun_nsid, &nsid)) {
+        answer(reply, ANS_SRB_INVALID_REQUEST);
         return;
     }
     command(reply, P_SETPROTO, OP_SET_FEATURES, nsid, req, rd32(buf + PS_SUBVALUE), bytes,
@@ -799,12 +808,6 @@ static void firmware_info(const struct ans_scsi_ctrl *ctrl, uint8_t *buf, const 
     uint32_t align = fw_granularity(info);
     uint32_t pending = (log[0] >> 4) & 7;
 
-    if (head + slot_size * slots > dlen) {
-        wr32(buf + FW_LENGTH, head + slot_size * slots);
-        wr32(buf + IOC_RETURNCODE, RC_OUTPUT_TOO_SMALL);
-        answer(reply, ANS_SRB_SUCCESS);
-        return;
-    }
     zero(o, dlen);
     wr32(o, v2 ? 2 : 1);
     wr32(o + 4, head);
@@ -819,6 +822,16 @@ static void firmware_info(const struct ans_scsi_ctrl *ctrl, uint8_t *buf, const 
     }
     for (uint32_t i = 0; i < slots; i++) {
         uint8_t *s = o + head + slot_size * i;
+        /*
+         * stornvme (0x14001d914) asks 16 x (i + 2) bytes for either layout, so a version 2
+         * slot can end past the buffer (user's decision, findings/0092).
+         */
+        if (dlen < 16 * (i + 2)) {
+            wr32(buf + FW_LENGTH, 16 * (slots + 1));
+            wr32(buf + IOC_RETURNCODE, RC_OUTPUT_TOO_SMALL);
+            answer(reply, ANS_SRB_SUCCESS);
+            return;
+        }
         wr8(s, i + 1);
         wr8(s + 1, i == 0 ? (info->frmw & 1) : 0);
         copy(s + 8, log + 8 + 8 * i, 8);
@@ -940,8 +953,12 @@ void ans_proto_command(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *ns
     reply->cmd.step = P_NONE;
     if (!buf || len < 0x14 || rd32(buf + PC_TYPE) != PROTOCOL_NVME)
         return;
+    /*
+     * From 54h bytes on the command (50h-8Fh) is read whatever the length, as stornvme
+     * (0x14001ff30) reads it (user's decision, findings/0092).
+     */
     if (len < 0x54 || rd32(buf + PC_VERSION) != 1 || rd32(buf + PC_LENGTH) != 0x54 ||
-        rd32(buf + PC_CMDLENGTH) != 0x40 || len < PC_HEADER) {
+        rd32(buf + PC_CMDLENGTH) != 0x40) {
         wr32(buf + PC_RETURN, PS_INVALID);
         return;
     }
@@ -1057,17 +1074,26 @@ void ans_proto_done(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *ns, u
             size = rd32(buf + T_SIZE);
             if (0x18 + T_ENTRY * n > size)
                 wr32(buf + T_SIZE, 0x18 + T_ENTRY * n);
-            for (uint32_t i = 0; i < n && T_INFO + T_ENTRY * (i + 1) <= len; i++) {
+            /*
+             * As stornvme (0x140022434-0x140022474): entry i (from 1) is written while
+             * 28h + 16 i fits the request, though the entry ends 14h further on; then the
+             * thresholds of the entries written (user's decision, findings/0092).
+             */
+            uint32_t written = 0;
+            for (uint32_t i = 0; i < n; i++) {
                 uint8_t *e = buf + T_INFO + T_ENTRY * i;
                 uint32_t k = i == 0 ? rd16(data + 1) : rd16(data + 0xc8 + 2 * (i - 1));
+                if (i > 0 && 0x28 + T_ENTRY * i > len)
+                    break;
                 wr16(e, i);
                 wr16(e + 2, (uint16_t)ans_kelvin_to_celsius((uint16_t)k));
                 wr16(e + 4, 0x8000);
                 wr16(e + 6, 0x8000);
+                written++;
             }
             /* the over-temperature threshold of sensor 0 first */
-            command(reply, P_TEMP_THRESHOLD | (n << 24), OP_GET_FEATURES, 0, 0x04, 0, 0, 0,
-                    false);
+            command(reply, P_TEMP_THRESHOLD | (written << 24), OP_GET_FEATURES, 0, 0x04, 0, 0,
+                    0, false);
             return;
         }
         case P_TEMP_THRESHOLD: {
@@ -1077,7 +1103,8 @@ void ans_proto_done(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *ns, u
                 answer(reply, cqe ? mapped(cqe->status) : ANS_SRB_ERROR);
                 return;
             }
-            if (T_INFO + T_ENTRY * (s + 1) <= len) {
+            {
+                /* into an entry written above, wherever it ends (stornvme 0x1400225f4) */
                 int16_t t = ans_kelvin_to_celsius((uint16_t)(cqe->result & 0xffff));
                 if (under) {
                     wr16(e + 6, (uint16_t)t);

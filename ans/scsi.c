@@ -821,8 +821,13 @@ static void write_buffer(const struct ans_scsi_ctrl *ctrl, const uint8_t *cdb, u
         uint32_t offset = be24(cdb + 3), length = be24(cdb + 6);
         uint32_t gran = fw_granularity(info);
 
-        /* length 0 is sent as stornvme sends it: NUMD FFFFFFFFh (user's decision) */
-        if ((offset & 3) || (length & 3) || length > buf_len) {
+        /*
+         * length 0 is sent as stornvme sends it: NUMD FFFFFFFFh. The length is not held
+         * against the request's (stornvme 0x140020558): the controller takes what the request
+         * has, then whatever the bounce buffer holds (user's decisions, findings/0092).
+         */
+        (void)buf_len;
+        if ((offset & 3) || (length & 3)) {
             refuse(reply, ANS_SRB_INVALID_REQUEST, ASC_INVALID_FIELD_CDB);
             return;
         }
@@ -921,10 +926,11 @@ static void security(const struct ans_scsi_ctrl *ctrl, const uint8_t *cdb, uint3
         refuse(reply, ANS_SRB_INVALID_REQUEST, ASC_INVALID_FIELD_CDB);
         return;
     }
-    if (cdb[4] & 0x80) /* INC_512 */
-        len = len > 0x7fffff ? 0xffffffffu : len * 512;
-    if (len > max_xfer(ctrl) || (!in && len > buf_len)) {
-        refuse(reply, ANS_SRB_BAD_SRB_BLOCK_LENGTH, ASC_INVALID_FIELD_CDB);
+    if (cdb[4] & 0x80) /* INC_512, in 32 bits as stornvme computes it */
+        len <<= 9;
+    /* a buffer shorter than the length, either way: 06h (stornvme 0x140022ff0, 0x140023128) */
+    if (len > buf_len) {
+        refuse(reply, ANS_SRB_INVALID_REQUEST, ASC_INVALID_FIELD_CDB);
         return;
     }
     admin(reply, in ? STEP_SECURITY_IN : STEP_SECURITY_OUT,
@@ -988,8 +994,11 @@ static void unmap(const struct ans_scsi_ctrl *ctrl, const uint8_t *cdb, const ui
         return;
     }
     n = be16(buf + 2) >> 4;
-    /* stornvme reads the descriptors without looking where the parameters end: not here */
-    if (n > ANS_MAX_RANGES || n > max_ranges || 8 + 16 * n > buf_len) {
+    /*
+     * stornvme reads the descriptors without looking where the parameters end
+     * (0x14000b270); so does this (user's decision, findings/0092).
+     */
+    if (n > ANS_MAX_RANGES || n > max_ranges) {
         refuse(reply, ANS_SRB_BAD_SRB_BLOCK_LENGTH, ASC_INVALID_FIELD_CDB);
         return;
     }

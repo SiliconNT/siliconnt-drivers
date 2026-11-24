@@ -281,6 +281,8 @@ static void nvme_reset(struct fake *f)
     f->nvmmu_asq_base = f->nvmmu_iosq_base = 0;
     f->ioq_cmds = f->ioq_cqes = 0;
     f->iocq_made = f->iosq_made = false;
+    f->shutdown_done = false;
+    f->nvme_dead = false;
     for (int q = 0; q < 2; q++) {
         f->cq_tail[q] = 0;
         f->cq_head[q] = 0;
@@ -298,6 +300,15 @@ void fake_init(struct fake *f, uint32_t sart_version)
     f->mdts = 8; /* 1 MiB */
     f->nsze = 122138132; /* 500.3 GB of 4 KiB blocks */
     f->lbads = 12;
+    /* R47: three namespaces, a volatile write cache, DSM, format, sanitize, two slots */
+    f->nn = 3;
+    f->ns_blocks[2] = 0x300;
+    f->ns_blocks[3] = 0x8000;
+    f->vwc = 1;
+    f->oncs = 4;
+    f->oacs = 4;
+    f->frmw = 2;
+    f->sanicap = 4;
     f->hang_admin_opcode = -1;
     f->fail_admin_opcode = -1;
     f->a2i_capacity = 8;
@@ -509,8 +520,19 @@ static void cp_run_changed(struct fake *f, bool run)
         f->buffers_answered = 0;
         f->eps_started = 0;
         f->a2i_n = 0;
-        f->cp = (f->needs_reset || f->silent) ? CP_DEAD : CP_WAIT_WAKE;
+        bool dead = f->needs_reset || f->silent || f->wedged;
+        if (!dead && f->silent_starts) {
+            f->silent_starts--;
+            dead = true;
+        }
+        f->cp = dead ? CP_DEAD : CP_WAIT_WAKE;
     } else {
+        /*
+         * R47: stopped while it ran (not asleep), the coprocessor never answers again in
+         * this boot; also after a crash (Linux: no known way to recover).
+         */
+        if (f->cp >= CP_WAIT_AP_ON && f->cp != CP_ASLEEP)
+            f->wedged = true;
         /* R32: stopped without the reset afterwards, the next start gets no HELLO */
         f->cp = CP_OFF;
         f->needs_reset = true;
@@ -521,29 +543,6 @@ static void cp_run_changed(struct fake *f, bool run)
 /* ------------------------------------------------------------------------------- */
 /* NVMe                                                                              */
 
-bool fake_whitelisted(int queue, uint8_t opcode, uint32_t nsid, uint32_t cdw10, uint32_t cdw11,
-                      uint8_t flags)
-{
-    if (flags)
-        return false;
-    if (queue == 0) {
-        switch (opcode) {
-            case 0x05:
-                return (cdw10 & 0xffff) == 1 && nsid == 0;
-            case 0x01:
-                return (cdw10 & 0xffff) == 1 && (cdw11 >> 16) == 1 && nsid == 0;
-            case 0x06:
-                return (cdw10 == 1 && nsid == 0) || (cdw10 == 0 && nsid == 1);
-            case 0x00:
-            case 0x04:
-                return cdw10 == 1 && nsid == 0;
-            default:
-                return false;
-        }
-    }
-    return opcode == 0x02 && nsid == 1;
-}
-
 uint8_t fake_disk_byte(uint64_t lba, uint32_t block_size, uint32_t i)
 {
     uint64_t x = lba * block_size + i;
@@ -552,10 +551,79 @@ uint8_t fake_disk_byte(uint64_t lba, uint32_t block_size, uint32_t i)
     return (uint8_t)(x >> 56);
 }
 
+static uint64_t ns_size(const struct fake *f, uint32_t nsid)
+{
+    if (nsid == 1)
+        return f->nsze;
+    return nsid < FAKE_MAX_NS && nsid <= f->nn ? f->ns_blocks[nsid] : 0;
+}
+
+static struct fake_wblock *wblock(struct fake *f, uint32_t nsid, uint64_t lba, bool add)
+{
+    struct fake_wblock *free_one = NULL;
+
+    for (uint32_t i = 0; i < FAKE_WBLOCKS; i++) {
+        struct fake_wblock *w = &f->wblocks[i];
+        if (w->used && w->nsid == nsid && w->lba == lba)
+            return w;
+        if (!w->used && !free_one)
+            free_one = w;
+    }
+    if (!add)
+        return NULL;
+    if (!free_one) {
+        fake_violation(f, "the fake keeps at most %u written blocks", FAKE_WBLOCKS);
+        return NULL;
+    }
+    free_one->used = true;
+    free_one->nsid = nsid;
+    free_one->lba = lba;
+    return free_one;
+}
+
+uint8_t fake_ns_byte(struct fake *f, uint32_t nsid, uint64_t lba, uint32_t i)
+{
+    uint32_t bs = 1u << f->lbads;
+    struct fake_wblock *w = bs <= 4096 ? wblock(f, nsid, lba, false) : NULL;
+
+    if (w)
+        return w->data[i];
+    return fake_disk_byte(lba + ((uint64_t)(nsid - 1) << 40), bs, i);
+}
+
+uint32_t fake_count_cmds(struct fake *f, int queue, uint8_t opcode)
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < f->ncmds; i++)
+        if (f->cmds[i].queue == queue && f->cmds[i].opcode == opcode)
+            n++;
+    return n;
+}
+
+const struct fake_cmd_record *fake_last_cmd(struct fake *f, int queue, uint8_t opcode)
+{
+    for (uint32_t i = f->ncmds; i > 0; i--)
+        if (f->cmds[i - 1].queue == queue && f->cmds[i - 1].opcode == opcode)
+            return &f->cmds[i - 1];
+    return NULL;
+}
+
+/* Reads bytes the controller takes from the memory the PRPs describe. */
+static bool prp_access(struct fake *f, uint64_t prp1, uint64_t prp2, uint32_t bytes,
+                       void (*fill)(struct fake *, uint8_t *, uint32_t off, uint32_t len, void *),
+                       void *ctx);
+
 /* Writes bytes from the controller into the memory the PRPs describe. */
 static bool prp_write(struct fake *f, uint64_t prp1, uint64_t prp2, uint32_t bytes,
                       void (*fill)(struct fake *, uint8_t *, uint32_t off, uint32_t len, void *),
                       void *ctx)
+{
+    return prp_access(f, prp1, prp2, bytes, fill, ctx);
+}
+
+static bool prp_access(struct fake *f, uint64_t prp1, uint64_t prp2, uint32_t bytes,
+                       void (*fill)(struct fake *, uint8_t *, uint32_t off, uint32_t len, void *),
+                       void *ctx)
 {
     uint32_t done = 0;
     uint32_t first = 4096 - (uint32_t)(prp1 & 0xfff);
@@ -610,6 +678,7 @@ static bool prp_write(struct fake *f, uint64_t prp1, uint64_t prp2, uint32_t byt
 }
 
 struct read_ctx {
+    uint32_t nsid;
     uint64_t slba;
     uint32_t bs;
 };
@@ -617,11 +686,42 @@ struct read_ctx {
 static void fill_disk(struct fake *f, uint8_t *p, uint32_t off, uint32_t len, void *vctx)
 {
     struct read_ctx *c = vctx;
-    (void)f;
     for (uint32_t i = 0; i < len; i++) {
         uint32_t o = off + i;
-        p[i] = fake_disk_byte(c->slba + o / c->bs, c->bs, o % c->bs);
+        p[i] = fake_ns_byte(f, c->nsid, c->slba + o / c->bs, o % c->bs);
     }
+}
+
+/* A write: the host's memory onto the disk. */
+static void take_disk(struct fake *f, uint8_t *p, uint32_t off, uint32_t len, void *vctx)
+{
+    struct read_ctx *c = vctx;
+    for (uint32_t i = 0; i < len; i++) {
+        uint32_t o = off + i;
+        struct fake_wblock *w = wblock(f, c->nsid, c->slba + o / c->bs, true);
+        if (w)
+            w->data[o % c->bs] = p[i];
+    }
+}
+
+/* The ranges of a deallocate command. */
+struct dsm_ctx {
+    uint32_t nsid;
+    uint32_t n;
+    uint8_t raw[4096];
+};
+
+static void take_ranges(struct fake *f, uint8_t *p, uint32_t off, uint32_t len, void *vctx)
+{
+    struct dsm_ctx *c = vctx;
+    (void)f;
+    memcpy(c->raw + off, p, len);
+}
+
+static void fill_bytes(struct fake *f, uint8_t *p, uint32_t off, uint32_t len, void *vctx)
+{
+    (void)f;
+    memcpy(p, (const uint8_t *)vctx + off, len);
 }
 
 static void put_str(uint8_t *p, const char *s, uint32_t len)
@@ -639,25 +739,45 @@ static void fill_id_ctrl(struct fake *f, uint8_t *p, uint32_t off, uint32_t len,
     put_str(page + 4, "FAKE0123456789ABCDEF", 20);
     put_str(page + 24, "APPLE SSD AP0512Z", 40);
     put_str(page + 64, "2000.1.0", 8);
+    page[0] = 0x6b; /* VID, SSVID 0x106b */
+    page[1] = 0x10;
+    page[2] = 0x6b;
+    page[3] = 0x10;
     page[77] = f->mdts;
+    memcpy(page + 256, &f->oacs, 2);
+    page[260] = f->frmw;
+    page[261] = f->lpa;
+    memcpy(page + 328, &f->sanicap, 4);
+    memcpy(page + 516, &f->nn, 4);
+    memcpy(page + 520, &f->oncs, 2);
+    page[525] = f->vwc;
     memcpy(p, page + off, len);
 }
 
 static void fill_id_ns(struct fake *f, uint8_t *p, uint32_t off, uint32_t len, void *ctx)
 {
     uint8_t page[4096];
-    (void)ctx;
+    uint32_t nsid = *(const uint32_t *)ctx;
+    uint64_t size = ns_size(f, nsid);
     memset(page, 0, sizeof(page));
-    memcpy(page, &f->nsze, 8);
-    memcpy(page + 8, &f->nsze, 8);
+    memcpy(page, &size, 8);
+    memcpy(page + 8, &size, 8);
     page[25] = 0; /* one LBA format */
     page[26] = 0; /* using format 0 */
-    uint32_t lbaf = f->lbads << 16;
+    page[29] = nsid < FAKE_MAX_NS ? f->ns_dps[nsid] : 0;
+    uint32_t lbaf = (f->lbads << 16) | (nsid < FAKE_MAX_NS ? f->ns_metadata[nsid] : 0);
     memcpy(page + 128, &lbaf, 4);
+    if (nsid == 3)
+        page[104] = 0x33; /* an NGUID for namespace 3 only (the M4 has none) */
     memcpy(p, page + off, len);
 }
 
 void fake_post_cqe(struct fake *f, int q, uint32_t tag, uint32_t status)
+{
+    fake_post_cqe_result(f, q, tag, status, 0);
+}
+
+void fake_post_cqe_result(struct fake *f, int q, uint32_t tag, uint32_t status, uint32_t result)
 {
     uint64_t cq = q == 0 ? f->nvme_acq : f->iocq_dva;
     uint32_t *e;
@@ -669,8 +789,11 @@ void fake_post_cqe(struct fake *f, int q, uint32_t tag, uint32_t status)
     e = fake_mem_at(f, cq + (uint64_t)f->cq_tail[q] * 16, 16);
     if (!e)
         return;
-    e[0] = e[1] = e[2] = 0;
+    e[0] = result;
+    e[1] = e[2] = 0;
     e[3] = tag | ((f->cq_phase[q] | (status << 1)) << 16);
+    if (f->ncmds && f->cmds[f->ncmds - 1].queue == q && f->cmds[f->ncmds - 1].slot == tag)
+        f->cmds[f->ncmds - 1].status = status;
     f->cq_tail[q]++;
     if (f->cq_tail[q] == QSIZE) {
         f->cq_tail[q] = 0;
@@ -717,17 +840,20 @@ static void execute(struct fake *f, int q, uint32_t tag)
         fake_violation(f, "command table entry for tag %u does not match the command", tag);
 
     if (f->ncmds < FAKE_MAX_CMDS) {
-        f->cmds[f->ncmds].queue = q;
-        f->cmds[f->ncmds].opcode = opcode;
-        f->cmds[f->ncmds].nsid = nsid;
-        f->cmds[f->ncmds].cdw10 = cdw10;
-        f->ncmds++;
+        struct fake_cmd_record *rec = &f->cmds[f->ncmds++];
+        rec->queue = q;
+        rec->slot = tag;
+        rec->opcode = opcode;
+        rec->nsid = nsid;
+        rec->cdw10 = cdw10;
+        rec->cdw11 = cdw11;
+        rec->cdw12 = cdw12;
+        rec->cdw13 = c[13];
+        rec->status = 0;
     }
-    if (!fake_whitelisted(q, opcode, nsid, cdw10, cdw11, flags)) {
-        fake_violation(f, "controller received a command off the whitelist: queue %d opcode "
-                          "0x%02x nsid %u",
-                       q, opcode, nsid);
-        fake_post_cqe(f, q, tag, 0x1); /* invalid opcode */
+    if (flags) {
+        fake_violation(f, "command with flags %02x (fused or SGL)", flags);
+        fake_post_cqe(f, q, tag, 0x2);
         return;
     }
 
@@ -738,10 +864,11 @@ static void execute(struct fake *f, int q, uint32_t tag)
             fake_post_cqe(f, q, tag, 0x2);
             return;
         }
+        uint32_t result = 0;
         switch (opcode) {
             case 0x05:
-                if (f->iocq_made || (cdw10 >> 16) != QSIZE - 1 || cdw11 != 3 ||
-                    !fake_mem_at(f, prp1, QSIZE * 16)) {
+                if (f->iocq_made || (cdw10 & 0xffff) != 1 || (cdw10 >> 16) != QSIZE - 1 ||
+                    cdw11 != 3 || nsid != 0 || !fake_mem_at(f, prp1, QSIZE * 16)) {
                     fake_violation(f, "bad create CQ: cdw10 %x cdw11 %x", cdw10, cdw11);
                     status = 0x2;
                     break;
@@ -752,8 +879,9 @@ static void execute(struct fake *f, int q, uint32_t tag)
                 f->cq_phase[1] = 1;
                 break;
             case 0x01:
-                if (f->iosq_made || !f->iocq_made || (cdw10 >> 16) != QSIZE - 1 ||
-                    (cdw11 & 0xffff) != 1 || !fake_mem_at(f, prp1, QSIZE * 64)) {
+                if (f->iosq_made || !f->iocq_made || (cdw10 & 0xffff) != 1 ||
+                    (cdw10 >> 16) != QSIZE - 1 || cdw11 != (1u | (1u << 16)) || nsid != 0 ||
+                    !fake_mem_at(f, prp1, QSIZE * 64)) {
                     fake_violation(f, "bad create SQ: cdw10 %x cdw11 %x", cdw10, cdw11);
                     status = 0x2;
                     break;
@@ -762,50 +890,141 @@ static void execute(struct fake *f, int q, uint32_t tag)
                 f->iosq_dva = prp1;
                 break;
             case 0x06:
-                if (!prp_write(f, prp1, prp2, 4096, cdw10 == 1 ? fill_id_ctrl : fill_id_ns, NULL))
-                    status = 0x2;
+                if (cdw10 == 1 && nsid == 0) {
+                    if (!prp_write(f, prp1, prp2, 4096, fill_id_ctrl, NULL))
+                        status = 0x2;
+                } else if (cdw10 == 0 && nsid >= 1 && nsid <= f->nn) {
+                    if (nsid < FAKE_MAX_NS && f->ns_status[nsid])
+                        status = f->ns_status[nsid];
+                    else if (!prp_write(f, prp1, prp2, 4096, fill_id_ns, &nsid))
+                        status = 0x2;
+                } else {
+                    status = 0x0b; /* invalid namespace or format */
+                }
                 break;
             case 0x00:
-                if (!f->iosq_made)
+                if (cdw10 != 1 || !f->iosq_made)
                     status = 0x101; /* invalid queue identifier */
-                f->iosq_made = false;
+                else
+                    f->iosq_made = false;
                 break;
             case 0x04:
-                if (!f->iocq_made || f->iosq_made)
+                if (cdw10 != 1 || !f->iocq_made || f->iosq_made)
                     status = 0x10c; /* invalid queue deletion */
                 else
                     f->iocq_made = false;
                 break;
+            case 0x02: { /* get log page: the page number in every byte */
+                uint32_t bytes = (((cdw10 >> 16) & 0xffff) + 1) * 4;
+                uint8_t page[4096];
+                if (bytes > sizeof(page)) {
+                    status = 0x2;
+                    break;
+                }
+                memset(page, (int)(cdw10 & 0xff), sizeof(page));
+                if (!prp_write(f, prp1, prp2, bytes, fill_bytes, page))
+                    status = 0x2;
+                break;
+            }
+            case 0x09: /* set features */
+                f->features[cdw10 & 0xff] = cdw11;
+                result = cdw11;
+                break;
+            case 0x0a: /* get features */
+                result = f->features[cdw10 & 0xff];
+                break;
+            default:
+                status = 0x1; /* invalid command opcode */
+                break;
         }
-        fake_post_cqe(f, q, tag, status);
+        fake_post_cqe_result(f, q, tag, status, result);
         return;
     }
 
-    /* read */
-    struct read_ctx rc;
-    uint32_t nlb = (cdw12 & 0xffff) + 1;
-    rc.slba = cdw10 | ((uint64_t)cdw11 << 32);
-    rc.bs = 1u << f->lbads;
-    if (rc.slba + nlb > f->nsze || (cdw12 >> 16)) {
-        fake_violation(f, "read of %u blocks at %llu outside the namespace", nlb,
-                       (unsigned long long)rc.slba);
-        fake_post_cqe(f, q, tag, 0x80);
+    /* the I/O queue */
+    if (tag == 0) {
+        fake_violation(f, "I/O command in slot 0, which is the admin queue's");
+        fake_post_cqe(f, q, tag, 0x2);
         return;
     }
-    if (f->hang_reads)
+    if (f->hang_io)
         return;
-    if (f->fail_read_status) {
-        fake_post_cqe(f, q, tag, (uint32_t)f->fail_read_status);
-        return;
+    switch (opcode) {
+        case 0x00: /* flush */
+            if (nsid != 0xffffffffu && !ns_size(f, nsid)) {
+                status = 0x0b;
+                break;
+            }
+            f->flushes++;
+            break;
+        case 0x01:   /* write */
+        case 0x02: { /* read */
+            struct read_ctx rc;
+            uint32_t nlb = (cdw12 & 0xffff) + 1;
+            rc.nsid = nsid;
+            rc.slba = cdw10 | ((uint64_t)cdw11 << 32);
+            rc.bs = 1u << f->lbads;
+            if (!ns_size(f, nsid)) {
+                status = 0x0b;
+                break;
+            }
+            if (rc.slba + nlb > ns_size(f, nsid) || (cdw12 & 0xbfff0000u)) {
+                fake_violation(f, "%s of %u blocks at %llu of namespace %u: cdw12 %x",
+                               opcode == 1 ? "write" : "read", nlb, (unsigned long long)rc.slba,
+                               nsid, cdw12);
+                status = 0x80;
+                break;
+            }
+            if (opcode == 0x01 && (cdw12 & (1u << 30)))
+                f->fua_writes++;
+            if (opcode == 0x02 && (cdw12 & (1u << 30)))
+                fake_violation(f, "read with FUA");
+            if (opcode == 0x02 && f->hang_reads)
+                return;
+            if (opcode == 0x02 && f->fail_read_status) {
+                status = (uint32_t)f->fail_read_status;
+                break;
+            }
+            if (!prp_access(f, prp1, prp2, nlb * rc.bs, opcode == 1 ? take_disk : fill_disk,
+                            &rc))
+                status = 0x2;
+            break;
+        }
+        case 0x09: { /* dataset management */
+            struct dsm_ctx dc;
+            dc.nsid = nsid;
+            dc.n = (cdw10 & 0xff) + 1;
+            if (!ns_size(f, nsid)) {
+                status = 0x0b;
+                break;
+            }
+            if (cdw11 != 4 || prp2 || !prp_access(f, prp1, 0, dc.n * 16, take_ranges, &dc)) {
+                fake_violation(f, "bad deallocate: cdw11 %x, %u ranges", cdw11, dc.n);
+                status = 0x2;
+                break;
+            }
+            for (uint32_t k = 0; k < dc.n && f->nranges < FAKE_RANGES; k++) {
+                struct fake_range *r = &f->ranges[f->nranges++];
+                r->nsid = nsid;
+                memcpy(&r->cattr, dc.raw + 16 * k, 4);
+                memcpy(&r->blocks, dc.raw + 16 * k + 4, 4);
+                memcpy(&r->lba, dc.raw + 16 * k + 8, 8);
+                if (r->lba + r->blocks > ns_size(f, nsid))
+                    fake_violation(f, "deallocate past the end of namespace %u", nsid);
+            }
+            break;
+        }
+        default:
+            status = 0x1; /* invalid command opcode */
+            break;
     }
-    if (!prp_write(f, prp1, prp2, nlb * rc.bs, fill_disk, &rc))
-        status = 0x2;
     fake_post_cqe(f, q, tag, status);
 }
 
 static void ring(struct fake *f, int q, uint32_t tag)
 {
     f->doorbells++;
+    f->last_doorbell[q] = tag;
     if (!(f->nvme_cc & 1) || !(f->nvme_csts & 1)) {
         fake_violation(f, "doorbell while the controller is not enabled");
         return;
@@ -850,18 +1069,22 @@ void fake_tick(struct fake *f)
     }
 
     /* controller status */
-    if (f->cp == CP_RUNNING || f->cp == CP_QUIESCED) {
+    if (f->nvme_dead) {
+        f->nvme_csts |= 2; /* CFS */
+    } else if (f->cp == CP_RUNNING || f->cp == CP_QUIESCED) {
         if ((f->nvme_cc & 1) && !(f->nvme_csts & 1) && !f->never_ready && f->nvme_asq &&
             f->nvme_acq && f->nvme_aqa == (((QSIZE - 1) << 16) | (QSIZE - 1)))
             f->nvme_csts |= 1;
-        if (((f->nvme_cc >> 14) & 3) == 1)
+        if (((f->nvme_cc >> 14) & 3) == 1) {
             f->nvme_csts = (f->nvme_csts & ~0xcu) | (2u << 2);
+            f->shutdown_done = true;
+        }
     }
     if (!(f->nvme_cc & 1))
         f->nvme_csts &= ~1u;
 
     /* commands */
-    if (f->cp == CP_RUNNING) {
+    if (f->cp == CP_RUNNING && !f->nvme_dead) {
         for (int q = 0; q < 2; q++) {
             uint32_t n = f->npending[q];
             f->npending[q] = 0;
@@ -1034,6 +1257,7 @@ static void nvme_write(struct fake *f, uint32_t off, uint32_t val)
             if (val >= QSIZE)
                 fake_violation(f, "completion doorbell %u", val);
             f->cq_head[off == F_DB_ACQ ? 0 : 1] = val;
+            f->cq_doorbells[off == F_DB_ACQ ? 0 : 1]++;
             return;
         case F_TCB_INVAL:
             f->last_inval = val;

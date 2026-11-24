@@ -2,8 +2,8 @@
 /*
  * Taken from m1n1 v1.9.9 (809541515659) src/nvme.h; see LICENSE.m1n1.
  * Changed for SiliconNT: the queue state lives in struct ans_core, and every command
- * goes through one function that checks it against a whitelist. See SiliconNT
- * findings/0071 conclusions 19-22 and findings/0072.
+ * goes through one function. See SiliconNT findings/0071 conclusions 19-21, findings/0072
+ * and findings/0092.
  */
 
 #ifndef ANS_NVME_H
@@ -53,15 +53,22 @@ enum ans_admin_wait {
 
 struct ans_nvme {
     struct ans_nvme_queue_mem q[ANS_NVME_QUEUES];
-    struct ans_dma prp;      /* one 4 KiB PRP list page per read tag */
+    struct ans_dma prp;      /* one 4 KiB page per slot, 0 for the admin queue, tag + 1 for an
+                                I/O tag: the command's PRP list, or a deallocate's ranges */
     struct ans_dma identify; /* one page for identify data */
-    uint64_t inflight;       /* read tags handed to the controller and not completed */
+    uint64_t inflight;       /* I/O tags handed to the controller and not completed */
     enum ans_admin_wait admin;
-    uint32_t admin_status;
+    int admin_status;
+    uint32_t admin_result;   /* dword 0 of the last admin completion */
+    uint32_t cqe;            /* the I/O completion queue entry done is being called for */
 };
 
-bool ans_nvme_allowed(enum ans_nvme_queue queue, const struct ans_nvme_cmd *cmd);
-int ans_nvme_submit(struct ans_core *core, enum ans_nvme_queue queue, uint16_t tag,
+/*
+ * Puts a command into slot of a queue and rings the doorbell. The slot is the command's
+ * number in the NVMMU, which both queues share: 0 on the admin queue, tag + 1 on the I/O
+ * queue.
+ */
+int ans_nvme_submit(struct ans_core *core, enum ans_nvme_queue queue, uint32_t slot,
                     const struct ans_nvme_cmd *cmd);
 
 #endif

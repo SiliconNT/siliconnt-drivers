@@ -7,7 +7,8 @@
  * all memory and every SART entry it added.
  *
  * Where the reset goes is R40's answer: before the coprocessor is started, and after
- * RUN is cleared whenever the controller is brought down; never with RUN set.
+ * RUN is cleared whenever the controller is brought down; never with RUN set. That a
+ * coprocessor stopped while it runs never starts again in this boot is R47's.
  *
  *   model_test            run everything
  *   model_test -v         also print the core's log
@@ -95,24 +96,6 @@ static struct rig *rig_new(uint32_t sart_version, bool interrupts)
     return r;
 }
 
-/* The explicit whitelist of the test, written apart from the core's and the fake's. */
-static bool test_whitelisted(const struct fake_cmd_record *c)
-{
-    if (c->queue == 1)
-        return c->opcode == 0x02 && c->nsid == 1;
-    switch (c->opcode) {
-        case 0x00: /* delete I/O SQ 1 */
-        case 0x04: /* delete I/O CQ 1 */
-            return c->cdw10 == 1 && c->nsid == 0;
-        case 0x01: /* create I/O SQ 1 */
-        case 0x05: /* create I/O CQ 1 */
-            return (c->cdw10 & 0xffff) == 1 && c->nsid == 0;
-        case 0x06: /* identify controller, namespace 1 */
-            return (c->cdw10 == 1 && c->nsid == 0) || (c->cdw10 == 0 && c->nsid == 1);
-    }
-    return false;
-}
-
 static void rig_finish(struct rig *r)
 {
     struct fake *f = &r->f;
@@ -123,13 +106,6 @@ static void rig_finish(struct rig *r)
                r->expected_violations, f->first_violation);
     CHECK(r->env.refused == 0);
     CHECK(r->env.contract_broken == 0);
-    for (uint32_t i = 0; i < f->ncmds; i++) {
-        if (!test_whitelisted(&f->cmds[i])) {
-            FAIL("a command off the whitelist reached the controller");
-            printf("    queue %d opcode 0x%02x nsid %u\n", f->cmds[i].queue, f->cmds[i].opcode,
-                   f->cmds[i].nsid);
-        }
-    }
 
     enum ans_state s = ans_get_state(&r->core);
     if (s == ANS_OFF || s == ANS_FAILED || s == ANS_CRASHED) {
@@ -236,14 +212,7 @@ static bool data_ok(const uint8_t *p, uint64_t lba, uint32_t bytes, uint32_t bs)
     return true;
 }
 
-static uint32_t count_cmds(struct fake *f, int queue, uint8_t opcode)
-{
-    uint32_t n = 0;
-    for (uint32_t i = 0; i < f->ncmds; i++)
-        if (f->cmds[i].queue == queue && f->cmds[i].opcode == opcode)
-            n++;
-    return n;
-}
+#define count_cmds fake_count_cmds
 
 /* ------------------------------------------------------------------------------- */
 /* Bring-up, identify, bring-down                                                    */
@@ -271,20 +240,31 @@ static void check_start_stop(bool interrupts)
     CHECK(env_logged(&r->env, "APPLE SSD AP0512Z"));
     CHECK(!env_logged(&r->env, "FAKE0123456789ABCDEF"));
 
-    /* identify controller, identify namespace, create CQ, create SQ, in that order */
-    CHECK(f->ncmds == 4);
-    CHECK(f->cmds[0].opcode == 0x06 && f->cmds[0].cdw10 == 1);
-    CHECK(f->cmds[1].opcode == 0x06 && f->cmds[1].cdw10 == 0 && f->cmds[1].nsid == 1);
-    CHECK(f->cmds[2].opcode == 0x05);
-    CHECK(f->cmds[3].opcode == 0x01);
+    /* the fields of the identify controller data (R47's values) */
+    CHECK(info->vid == 0x106b && info->ssvid == 0x106b);
+    CHECK(info->nn == 3 && info->vwc == 1 && info->oncs == 4 && info->oacs == 4);
+    CHECK(info->frmw == 2 && info->sanicap == 4 && info->lpa == 0 && info->npss == 0);
+
+    /* identify controller, namespaces 1 to 3 one by one, create CQ, create SQ, in order */
+    CHECK(f->ncmds == 6);
+    CHECK(f->cmds[0].opcode == 0x06 && f->cmds[0].cdw10 == 1 && f->cmds[0].nsid == 0);
+    for (uint32_t n = 1; n <= 3; n++)
+        CHECK(f->cmds[n].opcode == 0x06 && f->cmds[n].cdw10 == 0 && f->cmds[n].nsid == n);
+    CHECK(f->cmds[4].opcode == 0x05);
+    CHECK(f->cmds[5].opcode == 0x01);
     CHECK(f->resets == 1u);
+    /* admin commands are slot 0 */
+    for (uint32_t n = 0; n < f->ncmds; n++)
+        CHECK(f->cmds[n].slot == 0);
 
     stop(r);
     CHECK(ans_get_state(&r->core) == ANS_OFF);
     CHECK(f->cp == CP_OFF);
     CHECK((f->cpu_control & 0x10) == 0);
-    CHECK(f->ncmds == 6);
-    CHECK(f->cmds[4].opcode == 0x00 && f->cmds[5].opcode == 0x04);
+    CHECK(f->ncmds == 8);
+    CHECK(f->cmds[6].opcode == 0x00 && f->cmds[7].opcode == 0x04);
+    /* the NVMe shutdown: what the volatile cache holds reaches the medium */
+    CHECK(f->shutdown_done);
     CHECK(!f->iocq_made && !f->iosq_made);
     CHECK(fake_sart_entries_in_use(f) == 2);
     CHECK(fake_live_env_blocks(f) == 0);
@@ -432,11 +412,13 @@ static void check_reads(bool interrupts)
     uint8_t *v4[] = {(uint8_t *)b4a.va + 0x800, b4b.va, b4c.va};
     check_one_read(r, 3, 1000, 4, s4, 3, v4);
 
-    /* the largest read, 252 KiB, from an odd place: 64 pages */
+    /* the largest read, 252 KiB, from an odd place: 64 pages; the highest tag */
     struct buf b5 = buf_new(r, MAX_XFER + 4096);
     struct ans_segment s5 = {b5.dva + 0x204, MAX_XFER};
     uint8_t *v5[] = {(uint8_t *)b5.va + 0x204};
-    check_one_read(r, 62, 5000, MAX_XFER / 4096, &s5, 1, v5);
+    check_one_read(r, ANS_MAX_IO_DEPTH - 1, 5000, MAX_XFER / 4096, &s5, 1, v5);
+    /* tag 61 is slot 62, the highest Linux uses */
+    CHECK(r->f.last_doorbell[1] == 62);
 
     /* the last block */
     struct ans_segment s6 = {b1.dva, 4096};
@@ -457,7 +439,7 @@ static void test_reads_interrupts(void)
     check_reads(true);
 }
 
-/* All 63 tags in flight at once, completed in one go. */
+/* All 62 tags in flight at once, completed in one go: the completion doorbell rung once. */
 static void test_reads_in_flight(void)
 {
     struct rig *r = rig_new(3, false);
@@ -475,9 +457,11 @@ static void test_reads_in_flight(void)
     struct ans_segment s = {bufs[0].dva, 4096};
     CHECK(t_read(r, 0, 0, 1, &s, 1) == ANS_ERR_BUSY);
 
+    uint32_t cq_bells = r->f.cq_doorbells[1];
     for (int i = 0; i < 3 && d.count < ANS_MAX_IO_DEPTH; i++)
         poll(r, &d);
     CHECK(d.count == ANS_MAX_IO_DEPTH);
+    CHECK(r->f.cq_doorbells[1] == cq_bells + 1);
     for (uint16_t t = 0; t < ANS_MAX_IO_DEPTH; t++)
         CHECK(d.done[t] && d.status[t] == 0 && data_ok(bufs[t].va, 3000u + 17u * t, 8192, 4096));
 
@@ -567,143 +551,501 @@ static void test_read_refused(void)
 }
 
 /* ------------------------------------------------------------------------------- */
-/* The whitelist                                                                     */
+/* Writes, flushes, deallocation, any command, admin commands, namespaces            */
 
-static bool listed(enum ans_nvme_queue q, uint8_t opcode)
+static int t_rw(struct rig *r, uint16_t tag, bool write, bool fua, uint32_t nsid, uint64_t lba,
+                uint32_t blocks, const struct ans_segment *segs, uint32_t nsegs)
 {
-    if (q == ANS_NVME_IOQ)
-        return opcode == 0x02;
-    return opcode == 0x00 || opcode == 0x01 || opcode == 0x04 || opcode == 0x05 ||
-           opcode == 0x06;
+    struct ans_rw rw;
+
+    rw.write = write;
+    rw.fua = fua;
+    rw.nsid = nsid;
+    rw.lba = lba;
+    rw.blocks = blocks;
+    rw.segs = segs;
+    rw.nsegs = nsegs;
+    r->env.no_wait++;
+    int ret = ans_rw(&r->core, tag, &rw);
+    r->env.no_wait--;
+    return ret;
 }
 
-static bool submit_denied(struct rig *r, enum ans_nvme_queue q, uint16_t tag,
-                          const struct ans_nvme_cmd *cmd)
+/* Written blocks come back, on the disk and through reads; FUA only where asked. */
+static void test_writes(void)
 {
-    struct ans_nvme_queue_mem *qm = &r->core.nvme.q[q];
-    uint8_t before_cmd[64], before_tcb[128];
-    uint32_t bells = r->f.doorbells, lines = env_log_count(&r->env, "nvme: denied");
+    struct rig *r = rig_new(3, true);
+    struct done_rec d;
+    CHECK(start(r) == ANS_OK);
 
-    memcpy(before_cmd, (uint8_t *)qm->cmds.va + 64 * tag, 64);
-    memcpy(before_tcb, (uint8_t *)qm->tcbs.va + 128 * tag, 128);
-    int ret = ans_nvme_submit(&r->core, q, tag, cmd);
-    return ret == ANS_ERR_DENIED && r->f.doorbells == bells &&
-           memcmp(before_cmd, (uint8_t *)qm->cmds.va + 64 * tag, 64) == 0 &&
-           memcmp(before_tcb, (uint8_t *)qm->tcbs.va + 128 * tag, 128) == 0 &&
-           env_log_count(&r->env, "nvme: denied") == lines + 1;
+    /* three pages from an odd place, in two pieces */
+    struct buf a = buf_new(r, 2 * 4096), b = buf_new(r, 2 * 4096);
+    for (uint32_t i = 0; i < 2 * 4096; i++) {
+        ((uint8_t *)a.va)[i] = (uint8_t)(i * 7 + 1);
+        ((uint8_t *)b.va)[i] = (uint8_t)(i * 13 + 5);
+    }
+    struct ans_segment w[] = {{a.dva + 0x1000, 0x1000}, {b.dva, 0x2000}};
+    memset(&d, 0, sizeof(d));
+    CHECK(t_rw(r, 3, true, false, 1, 777, 3, w, 2) == ANS_OK);
+    poll(r, &d);
+    CHECK(d.done[3] && d.status[3] == 0);
+    for (uint32_t i = 0; i < 4096; i++) {
+        if (fake_ns_byte(&r->f, 1, 777, i) != ((uint8_t *)a.va)[0x1000 + i] ||
+            fake_ns_byte(&r->f, 1, 778, i) != ((uint8_t *)b.va)[i] ||
+            fake_ns_byte(&r->f, 1, 779, i) != ((uint8_t *)b.va)[0x1000 + i]) {
+            FAIL("written data differs");
+            break;
+        }
+    }
+    const struct fake_cmd_record *c = fake_last_cmd(&r->f, 1, 0x01);
+    CHECK(c && c->nsid == 1 && c->cdw10 == 777 && c->cdw11 == 0 && c->cdw12 == 2);
+    CHECK(r->f.fua_writes == 0);
+
+    /* read back what was written */
+    struct buf rb = buf_new(r, 3 * 4096);
+    struct ans_segment rs = {rb.dva, 3 * 4096};
+    memset(&d, 0, sizeof(d));
+    CHECK(t_rw(r, 0, false, true, 1, 777, 3, &rs, 1) == ANS_OK); /* FUA ignored for reads */
+    poll(r, &d);
+    CHECK(d.done[0] && d.status[0] == 0);
+    CHECK(memcmp(rb.va, (uint8_t *)a.va + 0x1000, 0x1000) == 0);
+    CHECK(memcmp((uint8_t *)rb.va + 0x1000, b.va, 0x2000) == 0);
+
+    /* FUA: cdw12 bit 30 */
+    struct ans_segment one = {a.dva, 4096};
+    memset(&d, 0, sizeof(d));
+    CHECK(t_rw(r, 61, true, true, 1, r->f.nsze - 1, 1, &one, 1) == ANS_OK);
+    poll(r, &d);
+    CHECK(d.done[61] && d.status[61] == 0);
+    CHECK(r->f.fua_writes == 1);
+    c = fake_last_cmd(&r->f, 1, 0x01);
+    CHECK(c && c->cdw12 == (1u << 30) && c->slot == 62);
+
+    /* namespace 2 and 3: their own block numbers */
+    memset(&d, 0, sizeof(d));
+    CHECK(t_rw(r, 4, true, false, 2, 0, 1, &one, 1) == ANS_OK);
+    CHECK(t_rw(r, 5, true, false, 3, 0x7fff, 1, &one, 1) == ANS_OK);
+    poll(r, &d);
+    CHECK(d.done[4] && d.done[5] && d.status[4] == 0 && d.status[5] == 0);
+    CHECK(fake_ns_byte(&r->f, 2, 0, 10) == ((uint8_t *)a.va)[10]);
+    CHECK(fake_ns_byte(&r->f, 3, 0x7fff, 10) == ((uint8_t *)a.va)[10]);
+    CHECK(fake_ns_byte(&r->f, 1, 0, 10) == fake_disk_byte(0, 4096, 10)); /* not namespace 1 */
+
+    /* refused without touching the controller */
+    uint32_t bells = r->f.doorbells;
+    CHECK(t_rw(r, 6, true, false, 2, 0x300, 1, &one, 1) == ANS_ERR_INVALID);  /* past end */
+    CHECK(t_rw(r, 6, true, false, 3, 0x7fff, 2, &w[1], 1) == ANS_ERR_INVALID);
+    CHECK(t_rw(r, 6, true, false, 4, 0, 1, &one, 1) == ANS_ERR_INVALID);      /* no such */
+    CHECK(t_rw(r, 6, true, false, 0, 0, 1, &one, 1) == ANS_ERR_INVALID);
+    CHECK(t_rw(r, 6, true, false, 1, 0, 2, &one, 1) == ANS_ERR_INVALID);      /* short */
+    struct ans_segment odd = {a.dva + 2, 4096};
+    CHECK(t_rw(r, 6, true, false, 1, 0, 1, &odd, 1) == ANS_ERR_PRP);
+    CHECK(r->f.doorbells == bells && r->core.nvme.inflight == 0);
+
+    stop(r);
+    rig_finish(r);
 }
 
-static void test_whitelist(void)
+static void test_flush(void)
+{
+    struct rig *r = rig_new(3, false);
+    struct done_rec d;
+    CHECK(start(r) == ANS_OK);
+    memset(&d, 0, sizeof(d));
+    r->env.no_wait++;
+    CHECK(ans_flush(&r->core, 7, 1) == ANS_OK);
+    CHECK(ans_flush(&r->core, 8, 0xffffffffu) == ANS_OK);
+    CHECK(ans_flush(&r->core, 9, 5) == ANS_ERR_INVALID);
+    CHECK(ans_flush(&r->core, 7, 1) == ANS_ERR_BUSY);
+    r->env.no_wait--;
+    poll(r, &d);
+    CHECK(d.done[7] && d.done[8] && d.status[7] == 0 && d.status[8] == 0);
+    CHECK(r->f.flushes == 2);
+    const struct fake_cmd_record *c = fake_last_cmd(&r->f, 1, 0x00);
+    CHECK(c && c->nsid == 0xffffffffu && c->slot == 9);
+    stop(r);
+    rig_finish(r);
+}
+
+static void test_deallocate(void)
+{
+    struct rig *r = rig_new(3, false);
+    struct done_rec d;
+    struct ans_range ranges[ANS_MAX_RANGES + 1];
+    CHECK(start(r) == ANS_OK);
+
+    for (uint32_t i = 0; i <= ANS_MAX_RANGES; i++) {
+        ranges[i].lba = 1000u + 100u * i;
+        ranges[i].blocks = 8 + i;
+    }
+    ranges[0].lba = (1ull << 33) + 3; /* beyond 2^32 in a big namespace */
+    r->f.nsze = 1ull << 34;
+    stop(r);
+    CHECK(start(r) == ANS_OK);
+
+    memset(&d, 0, sizeof(d));
+    r->env.no_wait++;
+    CHECK(ans_deallocate(&r->core, 2, 1, ranges, ANS_MAX_RANGES) == ANS_OK);
+    r->env.no_wait--;
+    poll(r, &d);
+    CHECK(d.done[2] && d.status[2] == 0);
+    CHECK(r->f.nranges == ANS_MAX_RANGES);
+    bool same = true;
+    for (uint32_t i = 0; i < ANS_MAX_RANGES && i < r->f.nranges; i++)
+        if (r->f.ranges[i].lba != ranges[i].lba || r->f.ranges[i].blocks != ranges[i].blocks ||
+            r->f.ranges[i].cattr != 0 || r->f.ranges[i].nsid != 1)
+            same = false;
+    CHECK(same);
+    const struct fake_cmd_record *c = fake_last_cmd(&r->f, 1, 0x09);
+    CHECK(c && c->cdw10 == ANS_MAX_RANGES - 1 && c->cdw11 == 4);
+
+    /* namespace 3; then too many, none, past the end */
+    memset(&d, 0, sizeof(d));
+    struct ans_range end = {0x8000 - 4, 4};
+    r->env.no_wait++;
+    CHECK(ans_deallocate(&r->core, 3, 3, &end, 1) == ANS_OK);
+    uint32_t bells = r->f.doorbells;
+    CHECK(ans_deallocate(&r->core, 4, 1, ranges, ANS_MAX_RANGES + 1) == ANS_ERR_INVALID);
+    CHECK(ans_deallocate(&r->core, 4, 1, ranges, 0) == ANS_ERR_INVALID);
+    struct ans_range past = {0x8000 - 4, 5};
+    CHECK(ans_deallocate(&r->core, 4, 3, &past, 1) == ANS_ERR_INVALID);
+    CHECK(ans_deallocate(&r->core, 4, 6, &end, 1) == ANS_ERR_INVALID);
+    CHECK(r->f.doorbells == bells);
+    r->env.no_wait--;
+    poll(r, &d);
+    CHECK(d.done[3] && d.status[3] == 0);
+    stop(r);
+    rig_finish(r);
+}
+
+struct result_rec {
+    struct ans_core *core;
+    uint32_t result[64];
+    int status[64];
+    uint32_t count;
+};
+
+static void on_done_result(void *ctx, uint16_t tag, int status)
+{
+    struct result_rec *rr = ctx;
+    if (tag < 64) {
+        rr->status[tag] = status;
+        rr->result[tag] = ans_completion_result(rr->core);
+    }
+    rr->count++;
+}
+
+/* Any I/O command reaches the controller, whatever its opcode: no list. */
+static void test_any_command(void)
 {
     struct rig *r = rig_new(3, false);
     struct ans_nvme_cmd cmd;
-    struct buf b = buf_new(r, 4096);
+    struct result_rec rr;
+    CHECK(start(r) == ANS_OK);
+    memset(&rr, 0, sizeof(rr));
+    rr.core = &r->core;
 
-    if (start(r) != ANS_OK) { /* the rest looks into the queues */
-        FAIL("start");
-        rig_finish(r);
-        return;
-    }
-
-    /* every opcode of both queues: only the listed ones may get through the check */
-    for (int q = 0; q < 2; q++) {
-        for (int op = 0; op < 256; op++) {
-            memset(&cmd, 0, sizeof(cmd));
-            cmd.opcode = (uint8_t)op;
-            cmd.nsid = 1;
-            cmd.prp1 = b.dva;
-            cmd.cdw10 = 1;
-            if (listed((enum ans_nvme_queue)q, (uint8_t)op))
-                continue;
-            if (!submit_denied(r, (enum ans_nvme_queue)q, q == 0 ? 0 : 7, &cmd)) {
-                FAIL("a command off the whitelist was not denied");
-                printf("    queue %d opcode 0x%02x\n", q, op);
-            }
-        }
-    }
-
-    /* listed opcodes with the wrong queue number, namespace, CNS or flags */
-    struct {
-        enum ans_nvme_queue q;
-        uint8_t opcode;
-        uint8_t flags;
-        uint32_t nsid;
-        uint32_t cdw10;
-        uint32_t cdw11;
-    } bad[] = {
-        {ANS_NVME_ADMINQ, 0x05, 0, 0, 2 | (63u << 16), 3},        /* create CQ 2 */
-        {ANS_NVME_ADMINQ, 0x01, 0, 0, 1 | (63u << 16), 1 | (2u << 16)}, /* SQ on CQ 2 */
-        {ANS_NVME_ADMINQ, 0x01, 0, 0, 0 | (63u << 16), 1 | (1u << 16)}, /* admin SQ */
-        {ANS_NVME_ADMINQ, 0x06, 0, 0, 2, 0},                      /* identify CNS 2 */
-        {ANS_NVME_ADMINQ, 0x06, 0, 2, 0, 0},                      /* namespace 2 */
-        {ANS_NVME_ADMINQ, 0x06, 0, 0xffffffff, 0, 0},             /* all namespaces */
-        {ANS_NVME_ADMINQ, 0x06, 0, 1, 1, 0},                      /* controller with nsid */
-        {ANS_NVME_ADMINQ, 0x00, 0, 0, 0, 0},                      /* delete admin SQ */
-        {ANS_NVME_ADMINQ, 0x04, 0, 0, 0, 0},                      /* delete admin CQ */
-        {ANS_NVME_ADMINQ, 0x06, 1, 0, 1, 0},                      /* fused */
-        {ANS_NVME_IOQ, 0x02, 0, 2, 0, 0},                         /* read namespace 2 */
-        {ANS_NVME_IOQ, 0x02, 0, 0xffffffff, 0, 0},
-        {ANS_NVME_IOQ, 0x02, 0x40, 1, 0, 0},                      /* SGL instead of PRP */
-    };
-    for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+    uint32_t before = r->f.ncmds;
+    for (uint32_t op = 0; op < 256; op++) {
         memset(&cmd, 0, sizeof(cmd));
-        cmd.opcode = bad[i].opcode;
-        cmd.flags = bad[i].flags;
-        cmd.nsid = bad[i].nsid;
-        cmd.cdw10 = bad[i].cdw10;
-        cmd.cdw11 = bad[i].cdw11;
-        cmd.prp1 = b.dva;
-        if (!submit_denied(r, bad[i].q, bad[i].q == ANS_NVME_ADMINQ ? 0 : 3, &cmd)) {
-            FAIL("a listed opcode with wrong fields was not denied");
-            printf("    case %u\n", i);
-        }
+        cmd.opcode = (uint8_t)op;
+        cmd.nsid = 1;
+        cmd.cdw13 = 0x1234 + op;
+        if (op == 0x00 || op == 0x01 || op == 0x02 || op == 0x09)
+            continue; /* the fake carries those out: tested above */
+        r->env.no_wait++;
+        CHECK(ans_command(&r->core, 0, &cmd, NULL, 0) == ANS_OK);
+        r->env.no_wait--;
+        fake_advance(&r->f, 10);
+        fake_tick(&r->f);
+        r->env.no_wait++;
+        ans_isr(&r->core, on_done_result, &rr);
+        r->env.no_wait--;
     }
+    CHECK(rr.count == 252);
+    CHECK(rr.status[0] == 0x1); /* the fake knows none of them: invalid opcode */
+    CHECK(r->f.ncmds == before + 252);
+    const struct fake_cmd_record *c = fake_last_cmd(&r->f, 1, 0xff);
+    CHECK(c && c->cdw13 == 0x1234 + 0xff && c->nsid == 1 && c->slot == 1);
 
-    /* and the listed ones with the right fields do pass the check */
+    /* with memory: the PRPs, and the MDTS */
+    struct buf b = buf_new(r, 2 * 1024 * KIB);
+    struct ans_segment s1 = {b.dva, 1024 * KIB}, s2 = {b.dva, 1024 * KIB + 4096};
     memset(&cmd, 0, sizeof(cmd));
-    cmd.opcode = 0x02;
-    cmd.nsid = 1;
-    CHECK(ans_nvme_allowed(ANS_NVME_IOQ, &cmd));
-    cmd.opcode = 0x06;
-    cmd.nsid = 0;
-    cmd.cdw10 = 1;
-    CHECK(ans_nvme_allowed(ANS_NVME_ADMINQ, &cmd));
-
-    /* the controller is still fine and only ever saw listed commands */
-    struct ans_segment s = {b.dva, 4096};
+    cmd.opcode = 0x80;
+    r->env.no_wait++;
+    CHECK(ans_command(&r->core, 1, &cmd, &s1, 1) == ANS_OK);
+    CHECK(ans_command(&r->core, 2, &cmd, &s2, 1) == ANS_ERR_INVALID);
+    r->env.no_wait--;
     struct done_rec d;
     memset(&d, 0, sizeof(d));
-    CHECK(t_read(r, 7, 3, 1, &s, 1) == ANS_OK);
     poll(r, &d);
-    CHECK(d.done[7] && data_ok(b.va, 3, 4096, 4096));
+    CHECK(d.done[1] && d.status[1] == 0x1);
     stop(r);
+    rig_finish(r);
+}
+
+/* Admin commands while the controller runs: they wait; I/O goes on meanwhile. */
+static void test_admin_commands(void)
+{
+    struct rig *r = rig_new(3, true);
+    struct ans_nvme_cmd cmd;
+    struct ans_completion cqe;
+    struct done_rec d;
+    CHECK(start(r) == ANS_OK);
+
+    /* get log page 2, 512 bytes, into a buffer of the caller's */
+    struct buf b = buf_new(r, 4096);
+    struct ans_segment s = {b.dva, 512};
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.opcode = 0x02;
+    cmd.nsid = 0xffffffffu;
+    cmd.cdw10 = 0x02 | (127u << 16);
+    memset(&cqe, 0xff, sizeof(cqe));
+    CHECK(ans_admin(&r->core, &cmd, &s, 1, 1000000, &cqe) == ANS_OK);
+    CHECK(cqe.status == 0);
+    CHECK(((uint8_t *)b.va)[0] == 2 && ((uint8_t *)b.va)[511] == 2 && ((uint8_t *)b.va)[512] == 0);
+
+    /* set and get features: dword 0 of the completion */
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.opcode = 0x09;
+    cmd.cdw10 = 0x06;
+    cmd.cdw11 = 1;
+    CHECK(ans_admin(&r->core, &cmd, NULL, 0, 1000000, &cqe) == ANS_OK && cqe.status == 0);
+    cmd.opcode = 0x0a;
+    cmd.cdw11 = 0;
+    CHECK(ans_admin(&r->core, &cmd, NULL, 0, 1000000, &cqe) == ANS_OK);
+    CHECK(cqe.status == 0 && cqe.result == 1);
+
+    /* a command the controller does not know: its status, not a failure of the call */
+    cmd.opcode = 0xc5;
+    CHECK(ans_admin(&r->core, &cmd, NULL, 0, 1000000, &cqe) == ANS_OK && cqe.status == 0x1);
+
+    /* Apple's 0xd8 cannot be described by PRPs: not sent */
+    uint32_t bells = r->f.doorbells;
+    cmd.opcode = 0xd8;
+    CHECK(ans_admin(&r->core, &cmd, NULL, 0, 1000000, &cqe) == ANS_ERR_DENIED);
+    CHECK(r->f.doorbells == bells);
+
+    /* a read while an admin command waits: the interrupt handler completes it */
+    struct ans_segment rs = {b.dva, 4096};
+    memset(&d, 0, sizeof(d));
+    r->env.done = on_done;
+    r->env.done_ctx = &d;
+    CHECK(t_read(r, 10, 42, 1, &rs, 1) == ANS_OK);
+    r->f.hang_admin_opcode = 0x0a;
+    cmd.opcode = 0x0a;
+    CHECK(ans_admin(&r->core, &cmd, NULL, 0, 2000, &cqe) == ANS_ERR_TIMEOUT);
+    CHECK(d.done[10] && data_ok(b.va, 42, 4096, 4096));
+    r->env.done = NULL;
+    r->env.done_ctx = NULL;
+    /* the timed-out one may still come: no more admin commands until a new start */
+    r->f.hang_admin_opcode = -1;
+    CHECK(ans_admin(&r->core, &cmd, NULL, 0, 1000000, &cqe) == ANS_ERR_DEVICE);
+    CHECK(ans_get_state(&r->core) == ANS_READY); /* I/O goes on */
+
+    /* the stop cannot delete the queues: it still shuts the controller down and sleeps */
+    stop(r);
+    CHECK(ans_get_state(&r->core) == ANS_FAILED);
+    CHECK(r->f.shutdown_done && r->f.cp == CP_OFF && !r->f.wedged);
+    CHECK(ans_can_start(&r->core));
+    CHECK(start(r) == ANS_OK); /* and comes back */
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.opcode = 0x0a;
+    cmd.cdw10 = 0x06;
+    CHECK(ans_admin(&r->core, &cmd, NULL, 0, 1000000, &cqe) == ANS_OK);
+    stop(r);
+    CHECK(ans_get_state(&r->core) == ANS_OFF);
+    rig_finish(r);
+}
+
+/* ans_cancel_admin(): a waiting admin command gives up at once. */
+static void test_admin_cancelled(void)
+{
+    struct rig *r = rig_new(3, false);
+    struct ans_nvme_cmd cmd;
+    struct ans_completion cqe;
+    CHECK(start(r) == ANS_OK);
+    r->f.hang_admin_opcode = 0x0a;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.opcode = 0x0a;
+    ans_cancel_admin(&r->core); /* before: does not count */
+    r->env.cancel_at_wait = r->env.waits + 3;
+    CHECK(ans_admin(&r->core, &cmd, NULL, 0, 1000000, &cqe) == ANS_ERR_STATE);
+    CHECK(r->f.now_us < 1000);
+    CHECK(env_logged(&r->env, "cancelled"));
+    stop(r);
+    rig_finish(r);
+}
+
+/* Namespaces: each identified; one that cannot be used, an inactive one, a failing one. */
+static void test_namespaces(void)
+{
+    struct rig *r = rig_new(3, false);
+    r->f.nn = 6;
+    r->f.ns_blocks[4] = 0;       /* inactive */
+    r->f.ns_blocks[5] = 100;
+    r->f.ns_metadata[5] = 8;     /* metadata: not usable */
+    r->f.ns_blocks[6] = 100;
+    r->f.ns_status[6] = 0x0b;    /* identify fails */
+    CHECK(start(r) == ANS_OK);
+
+    const struct ans_ns *ns1 = ans_get_ns(&r->core, 1), *ns2 = ans_get_ns(&r->core, 2),
+                        *ns3 = ans_get_ns(&r->core, 3);
+    CHECK(ns1 && ns1->blocks == r->f.nsze && ns1->block_size == 4096 && ns1->usable);
+    CHECK(ns2 && ns2->blocks == 0x300 && ns2->usable);
+    CHECK(ns3 && ns3->blocks == 0x8000 && ns3->usable && ns3->nguid[0] == 0x33);
+    CHECK(ns2->nguid[0] == 0);
+    CHECK(ans_get_ns(&r->core, 4) == NULL);
+    const struct ans_ns *ns5 = ans_get_ns(&r->core, 5);
+    CHECK(ns5 && !ns5->usable && ns5->metadata == 8);
+    CHECK(ans_get_ns(&r->core, 6) == NULL);
+    CHECK(ans_get_ns(&r->core, 0) == NULL && ans_get_ns(&r->core, 7) == NULL);
+    CHECK(count_cmds(&r->f, 0, 0x06) == 7);
+
+    struct buf b = buf_new(r, 4096);
+    struct ans_segment s = {b.dva, 4096};
+    CHECK(t_rw(r, 0, false, false, 5, 0, 1, &s, 1) == ANS_ERR_INVALID);
+    stop(r);
+
+    /* namespace 1 that cannot be used fails the start */
+    r->f.ns_status[6] = 0;
+    r->f.lbads = 13;
+    CHECK(start(r) == ANS_ERR_DEVICE);
+    CHECK(env_logged(&r->env, "namespace 1 cannot be used"));
+    rig_finish(r);
+}
+
+/* ------------------------------------------------------------------------------- */
+/* Start again after a failure; recover a controller that stopped answering           */
+
+/* E1a (R47): the first start gets no HELLO; the core brings it down and tries again. */
+static void test_start_retried(void)
+{
+    struct rig *r = rig_new(3, false);
+    r->f.silent_starts = 1;
+    CHECK(start(r) == ANS_OK);
+    CHECK(r->f.run_sets == 2);
+    CHECK(r->f.resets == 3); /* before, after the failure, before again */
+    CHECK(env_logged(&r->env, "trying again (1 of 2)"));
+    CHECK(r->f.now_us >= 1000000 && r->f.now_us < 1200000);
+    stop(r);
+    CHECK(ans_get_state(&r->core) == ANS_OFF);
+
+    /* two failures: the third try works */
+    r->f.silent_starts = 2;
+    CHECK(start(r) == ANS_OK);
+    stop(r);
+    /* three: given up, but may be started again later */
+    r->f.silent_starts = 3;
+    CHECK(start(r) == ANS_ERR_TIMEOUT);
+    CHECK(ans_get_state(&r->core) == ANS_FAILED && ans_can_start(&r->core));
+    CHECK(start(r) == ANS_OK);
+    stop(r);
+    rig_finish(r);
+}
+
+/* A read never completes: brought down the normal way, started again, the read sent again. */
+static void check_recover(bool interrupts, int how)
+{
+    struct rig *r = rig_new(3, interrupts);
+    struct done_rec d;
+    CHECK(start(r) == ANS_OK);
+    struct buf b = buf_new(r, 4096);
+    struct ans_segment s = {b.dva, 4096};
+    memset(&d, 0, sizeof(d));
+    r->f.hang_reads = true;
+    CHECK(t_read(r, 2, 9, 1, &s, 1) == ANS_OK);
+    for (int i = 0; i < 10; i++)
+        poll(r, &d);
+    CHECK(d.count == 0);
+
+    if (how == 1)
+        r->f.nvme_dead = true;          /* the controller is gone, the coprocessor is not */
+    if (how == 2)
+        r->f.hang_admin_opcode = 0x00;  /* deleting the queue never ends */
+    uint64_t t0 = r->f.now_us;
+    stop(r);
+    CHECK(ans_get_state(&r->core) == (how == 0 ? ANS_OFF : ANS_FAILED));
+    CHECK(r->f.cp == CP_OFF && !r->f.wedged);
+    CHECK(how == 1 || r->f.shutdown_done);
+    CHECK(fake_live_env_blocks(&r->f) == 0);
+    /* bounded: delete 1 s, shutdown 5 s, disable 1 s, sleep 1 s at most */
+    CHECK(r->f.now_us - t0 < 9000000);
+    if (how == 1)
+        CHECK(count_cmds(&r->f, 0, 0x00) == 0); /* no commands to a dead controller */
+
+    r->f.hang_reads = false;
+    r->f.hang_admin_opcode = -1;
+    CHECK(ans_can_start(&r->core));
+    CHECK(start(r) == ANS_OK);
+    memset(&d, 0, sizeof(d));
+    CHECK(t_read(r, 2, 9, 1, &s, 1) == ANS_OK);
+    poll(r, &d);
+    CHECK(d.done[2] && d.status[2] == 0 && data_ok(b.va, 9, 4096, 4096));
+    stop(r);
+    CHECK(ans_get_state(&r->core) == ANS_OFF);
+    rig_finish(r);
+}
+
+static void test_recover_read_hangs(void)
+{
+    check_recover(false, 0);
+    check_recover(true, 0);
+}
+
+static void test_recover_controller_dead(void)
+{
+    check_recover(false, 1);
+}
+
+static void test_recover_admin_hangs(void)
+{
+    check_recover(true, 2);
+}
+
+/* R47 E1b: a coprocessor stopped while it runs never starts again in this boot. */
+static void test_no_restart_after_halt(void)
+{
+    struct rig *r = rig_new(3, false);
+    CHECK(start(r) == ANS_OK);
+    t_halt(r);
+    stop(r);
+    CHECK(!ans_can_start(&r->core));
+    uint32_t writes = r->f.reg_writes;
+    CHECK(start(r) == ANS_ERR_STATE);
+    CHECK(r->f.reg_writes == writes);
+    CHECK(env_logged(&r->env, "cannot be started again in this boot"));
     rig_finish(r);
 }
 
 /* ------------------------------------------------------------------------------- */
 /* Timeouts and a coprocessor that does not answer                                  */
 
-static void check_failed_start(struct rig *r, int want, const char *log)
+/*
+ * A start that fails: tried `tries` times in all, each time brought down cleanly (RUN
+ * cleared, then the reset), and the controller left so it may be started again.
+ */
+static void check_failed_start(struct rig *r, int want, const char *log, uint32_t tries)
 {
     CHECK(start(r) == want);
-    CHECK(log == NULL || env_logged(&r->env, log));
+    CHECK(log == NULL || env_log_count(&r->env, log) == tries);
+    CHECK(r->f.run_sets == tries);
     CHECK((r->f.cpu_control & 0x10) == 0);
     CHECK(fake_live_env_blocks(&r->f) == 0);
     CHECK(fake_sart_entries_in_use(&r->f) == 2);
     CHECK(!r->f.needs_reset);
+    CHECK(!r->f.wedged);
     CHECK(ans_get_state(&r->core) == ANS_FAILED);
-    /* not tried again in the same boot */
-    uint32_t writes = r->f.reg_writes;
-    CHECK(ans_start(&r->core, &r->env, &r->cfg) == ANS_ERR_STATE);
-    CHECK(r->f.reg_writes == writes);
+    CHECK(ans_can_start(&r->core));
 }
 
 static void test_coprocessor_silent(void)
 {
     struct rig *r = rig_new(3, false);
     r->f.silent = true;
-    check_failed_start(r, ANS_ERR_TIMEOUT, "timeout while waiting for HELLO");
-    CHECK(r->f.now_us >= 1000000 && r->f.now_us < 1100000);
+    check_failed_start(r, ANS_ERR_TIMEOUT, "timeout while waiting for HELLO", 3);
+    CHECK(r->f.now_us >= 3000000 && r->f.now_us < 3300000);
     rig_finish(r);
 }
 
@@ -711,7 +1053,7 @@ static void test_coprocessor_silent_interrupts(void)
 {
     struct rig *r = rig_new(3, true);
     r->f.silent = true;
-    check_failed_start(r, ANS_ERR_TIMEOUT, "timeout while waiting for HELLO");
+    check_failed_start(r, ANS_ERR_TIMEOUT, "timeout while waiting for HELLO", 3);
     rig_finish(r);
 }
 
@@ -719,8 +1061,8 @@ static void test_controller_never_ready(void)
 {
     struct rig *r = rig_new(3, false);
     r->f.never_ready = true;
-    check_failed_start(r, ANS_ERR_TIMEOUT, "timeout while waiting for CSTS.RDY to be set");
-    CHECK(r->f.now_us >= 5000000 && r->f.now_us < 5200000);
+    check_failed_start(r, ANS_ERR_TIMEOUT, "timeout while waiting for CSTS.RDY to be set", 3);
+    CHECK(r->f.now_us >= 15000000 && r->f.now_us < 15600000);
     CHECK(r->f.cp == CP_OFF);
     rig_finish(r);
 }
@@ -729,7 +1071,7 @@ static void test_boot_status_never_ok(void)
 {
     struct rig *r = rig_new(3, false);
     r->f.never_boot_status = true;
-    check_failed_start(r, ANS_ERR_TIMEOUT, "ANS did not boot correctly");
+    check_failed_start(r, ANS_ERR_TIMEOUT, "ANS did not boot correctly", 3);
     CHECK(r->f.ncmds == 0);
     rig_finish(r);
 }
@@ -738,7 +1080,7 @@ static void test_admin_command_hangs(void)
 {
     struct rig *r = rig_new(3, false);
     r->f.hang_admin_opcode = 0x06;
-    check_failed_start(r, ANS_ERR_TIMEOUT, "timeout while waiting for identify controller");
+    check_failed_start(r, ANS_ERR_TIMEOUT, "timeout while waiting for identify controller", 3);
     rig_finish(r);
 }
 
@@ -746,7 +1088,7 @@ static void test_admin_command_fails(void)
 {
     struct rig *r = rig_new(3, false);
     r->f.fail_admin_opcode = 0x01; /* create SQ */
-    check_failed_start(r, ANS_ERR_DEVICE, "create sq command failed");
+    check_failed_start(r, ANS_ERR_DEVICE, "create sq command failed with status", 1);
     /* the completion queue that was made is deleted again */
     CHECK(count_cmds(&r->f, 0, 0x04) == 1);
     CHECK(!r->f.iocq_made);
@@ -757,7 +1099,7 @@ static void test_mdts_too_small(void)
 {
     struct rig *r = rig_new(3, false);
     r->f.mdts = 5; /* 128 KiB */
-    check_failed_start(r, ANS_ERR_DEVICE, "takes at most 131072 bytes");
+    check_failed_start(r, ANS_ERR_DEVICE, "takes at most 131072 bytes", 1);
     CHECK(count_cmds(&r->f, 0, 0x05) == 0);
     rig_finish(r);
 }
@@ -772,6 +1114,8 @@ static void test_sleep_never_acked(void)
     CHECK(ans_get_state(&r->core) == ANS_FAILED);
     CHECK((r->f.cpu_control & 0x10) == 0);
     CHECK(!r->f.needs_reset);
+    /* it did not go to sleep: stopped while it ran (R47) */
+    CHECK(!ans_can_start(&r->core) && r->f.wedged);
     rig_finish(r);
 }
 
@@ -1038,7 +1382,7 @@ static void test_bad_rtkit_version(void)
 {
     struct rig *r = rig_new(3, false);
     r->f.bad_version = true;
-    check_failed_start(r, ANS_ERR_DEVICE, "must overlap versions [13,14]");
+    check_failed_start(r, ANS_ERR_DEVICE, "must overlap versions [13,14]", 3);
     rig_finish(r);
 }
 
@@ -1046,7 +1390,7 @@ static void test_buffer_at_own_address(void)
 {
     struct rig *r = rig_new(3, false);
     r->f.buffer_at_own_addr = true;
-    check_failed_start(r, ANS_ERR_DEVICE, "at its own address");
+    check_failed_start(r, ANS_ERR_DEVICE, "asked for a buffer at its own address", 3);
     rig_finish(r);
 }
 
@@ -1258,8 +1602,8 @@ static void test_tcb_invalidation_failure_logged(void)
     CHECK(t_read(r, 4, 4, 1, &s, 1) == ANS_OK);
     poll(r, &d);
     CHECK(d.done[4] && d.status[4] == 0 && data_ok(b.va, 4, 4096, 4096));
-    CHECK(env_logged(&r->env, "NVMMU invalidation for tag 4 failed"));
-    CHECK(r->f.last_inval == 4);
+    CHECK(env_logged(&r->env, "NVMMU invalidation for slot 5 failed"));
+    CHECK(r->f.last_inval == 5);
     CHECK(ans_get_stats(&r->core)->nvmmu_inval_failed == 1);
     stop(r);
     rig_finish(r);
@@ -1285,7 +1629,18 @@ static const struct test tests[] = {
     {"read_high_lba", test_read_high_lba},
     {"read_error_status", test_read_error_status},
     {"read_refused", test_read_refused},
-    {"whitelist", test_whitelist},
+    {"writes", test_writes},
+    {"flush", test_flush},
+    {"deallocate", test_deallocate},
+    {"any_command", test_any_command},
+    {"admin_commands", test_admin_commands},
+    {"admin_cancelled", test_admin_cancelled},
+    {"namespaces", test_namespaces},
+    {"start_retried", test_start_retried},
+    {"recover_read_hangs", test_recover_read_hangs},
+    {"recover_controller_dead", test_recover_controller_dead},
+    {"recover_admin_hangs", test_recover_admin_hangs},
+    {"no_restart_after_halt", test_no_restart_after_halt},
     {"coprocessor_silent", test_coprocessor_silent},
     {"coprocessor_silent_interrupts", test_coprocessor_silent_interrupts},
     {"controller_never_ready", test_controller_never_ready},

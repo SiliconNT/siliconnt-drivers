@@ -5,7 +5,8 @@
  * the controller reaches by DMA. It follows what m1n1 and Linux show the real one
  * does, as far as the core depends on it, and it checks every access the core makes.
  * Anything the core does that the real controller would not take, or that the project
- * forbids, is counted as a violation.
+ * forbids, is counted as a violation. A command the fake does not implement is answered
+ * as a controller answers one it does not know (Invalid Command Opcode), not counted.
  */
 
 #ifndef FAKE_ANS_H
@@ -24,6 +25,9 @@
 #define FAKE_MAX_BLOCKS 512
 #define FAKE_MAX_CMDS   4096
 #define FAKE_FIFO       64
+#define FAKE_MAX_NS     8     /* namespaces 1..7 */
+#define FAKE_WBLOCKS    160   /* blocks written, each kept */
+#define FAKE_RANGES     512   /* deallocate ranges kept */
 
 struct fake_msg {
     uint64_t msg0;
@@ -58,9 +62,26 @@ enum fake_cp {
 
 struct fake_cmd_record {
     int queue; /* 0 admin, 1 I/O */
+    uint32_t slot;
     uint8_t opcode;
     uint32_t nsid;
-    uint32_t cdw10;
+    uint32_t cdw10, cdw11, cdw12, cdw13;
+    uint32_t status; /* what the fake answered */
+};
+
+/* A block a write put on the disk. */
+struct fake_wblock {
+    bool used;
+    uint32_t nsid;
+    uint64_t lba;
+    uint8_t data[4096];
+};
+
+struct fake_range {
+    uint32_t nsid;
+    uint32_t cattr;
+    uint32_t blocks;
+    uint64_t lba;
 };
 
 struct fake {
@@ -70,6 +91,18 @@ struct fake {
     uint8_t mdts;            /* identify controller byte 77 */
     uint64_t nsze;           /* namespace 1 size in blocks */
     uint32_t lbads;          /* log2 of the block size */
+    uint32_t nn;             /* namespaces; R47: 3 */
+    uint64_t ns_blocks[FAKE_MAX_NS];   /* sizes of namespaces 2.. (1 is nsze); 0 inactive */
+    uint16_t ns_metadata[FAKE_MAX_NS]; /* metadata bytes per block of a namespace */
+    uint8_t ns_dps[FAKE_MAX_NS];       /* protection type of a namespace */
+    uint32_t ns_status[FAKE_MAX_NS];   /* identify of this namespace fails with it */
+    uint8_t vwc, frmw, lpa;            /* identify controller fields (R47) */
+    uint16_t oacs, oncs;
+    uint32_t sanicap;
+    uint32_t silent_starts;  /* the next this many starts get no HELLO */
+    bool hang_io;            /* no I/O command completes */
+    bool nvme_dead;          /* CSTS.CFS: the controller does nothing, until RUN is cleared */
+    uint32_t features[256];  /* Get Features answers this; Set Features sets it */
     bool needs_reset;        /* RUN was cleared without a reset since: no HELLO */
     bool silent;             /* the coprocessor never answers */
     bool bad_version;        /* HELLO offers versions the core does not speak */
@@ -84,6 +117,7 @@ struct fake {
     bool buffer_at_own_addr; /* asks for a buffer at an address of its own */
     uint32_t tcb_stat;       /* value of NVMMU_TCB_STAT */
     uint32_t a2i_capacity;   /* how many messages the host-to-coprocessor FIFO holds */
+    bool wedged;             /* stopped while running: never answers again in this boot (R47) */
     bool pmgr_inactive;      /* the power state register does not say "active" */
     bool pmgr_all_ones;      /* the power state register reads as all ones */
     bool extra_messages;     /* sends syslog and ioreport messages that must be acked */
@@ -126,6 +160,14 @@ struct fake {
     uint64_t busy[2];     /* tags handed to the controller and not completed */
     uint32_t last_inval;
     bool irq;             /* a completion was posted since the test last looked */
+    uint32_t cq_doorbells[2];
+    uint32_t last_doorbell[2];
+    bool shutdown_done;   /* CC.SHN was honoured since the last start */
+    uint32_t flushes;
+    uint32_t fua_writes;
+    struct fake_wblock wblocks[FAKE_WBLOCKS];
+    struct fake_range ranges[FAKE_RANGES];
+    uint32_t nranges;
 
     /* --- power manager --- */
     int reset_step;
@@ -156,6 +198,7 @@ void fake_reg_write(struct fake *f, int rgn, uint32_t off, unsigned width, uint6
 
 void fake_tick(struct fake *f);
 void fake_post_cqe(struct fake *f, int q, uint32_t tag, uint32_t status);
+void fake_post_cqe_result(struct fake *f, int q, uint32_t tag, uint32_t status, uint32_t result);
 void fake_advance(struct fake *f, uint32_t usec);
 
 bool fake_mem_alloc(struct fake *f, size_t size, bool from_env, void **va, uint64_t *dva);
@@ -167,8 +210,10 @@ bool fake_sart_covers(struct fake *f, uint64_t dva, uint64_t size);
 uint32_t fake_sart_entries_in_use(struct fake *f);
 bool fake_sart_unchanged_iboot(struct fake *f);
 
-bool fake_whitelisted(int queue, uint8_t opcode, uint32_t nsid, uint32_t cdw10, uint32_t cdw11,
-                      uint8_t flags);
 uint8_t fake_disk_byte(uint64_t lba, uint32_t block_size, uint32_t i);
+/* What the disk holds now: written data, or else fake_disk_byte() (shifted per namespace). */
+uint8_t fake_ns_byte(struct fake *f, uint32_t nsid, uint64_t lba, uint32_t i);
+uint32_t fake_count_cmds(struct fake *f, int queue, uint8_t opcode);
+const struct fake_cmd_record *fake_last_cmd(struct fake *f, int queue, uint8_t opcode);
 
 #endif

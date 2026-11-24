@@ -979,6 +979,23 @@ static void test_namespaces(void)
     r->f.lbads = 13;
     CHECK(start(r) == ANS_ERR_DEVICE);
     CHECK(env_logged(&r->env, "namespace 1 cannot be used"));
+
+    /* not on the Windows side: stornvme starts with any namespaces, or none */
+    r->cfg.steps = ANS_START_STORNVME;
+    CHECK(start(r) == ANS_OK);
+    CHECK(ans_get_ns(&r->core, 1) && !ans_get_ns(&r->core, 1)->usable);
+    CHECK(ans_get_ns(&r->core, 2) && !ans_get_ns(&r->core, 2)->usable);
+    stop(r);
+    r->f.lbads = 12;
+    r->f.ns_status[1] = 0x0b; /* identify namespace 1 fails */
+    CHECK(start(r) == ANS_OK);
+    CHECK(ans_get_ns(&r->core, 1) == NULL && ans_get_ns(&r->core, 2)->usable);
+    CHECK(ans_get_info(&r->core)->blocks == 0);
+    stop(r);
+    r->f.nn = 0;
+    CHECK(start(r) == ANS_OK);
+    CHECK(ans_get_ns(&r->core, 1) == NULL && ans_get_ns(&r->core, 2) == NULL);
+    stop(r);
     rig_finish(r);
 }
 
@@ -1137,6 +1154,29 @@ static void check_failed_start(struct rig *r, int want, const char *log, uint32_
  * Whether the write cache setting can be saved: asked at every start, only as stornvme
  * asks (NVMeControllerGetFeaturesSupportedCacheCapabilities), Get Features 06h with SEL 3.
  */
+/* Get or Set Features of one feature, admin queue. */
+static const struct fake_cmd_record *last_feature(struct rig *r, uint8_t opcode, uint32_t fid)
+{
+    const struct fake_cmd_record *c = NULL;
+
+    for (uint32_t i = 0; i < r->f.ncmds; i++)
+        if (r->f.cmds[i].queue == 0 && r->f.cmds[i].opcode == opcode &&
+            (r->f.cmds[i].cdw10 & 0xff) == fid)
+            c = &r->f.cmds[i];
+    return c;
+}
+
+static uint32_t count_feature(struct rig *r, uint8_t opcode, uint32_t fid)
+{
+    uint32_t n = 0;
+
+    for (uint32_t i = 0; i < r->f.ncmds; i++)
+        if (r->f.cmds[i].queue == 0 && r->f.cmds[i].opcode == opcode &&
+            (r->f.cmds[i].cdw10 & 0xff) == fid)
+            n++;
+    return n;
+}
+
 static void test_write_cache_saveable(void)
 {
     struct rig *r = rig_new(3, false);
@@ -1146,7 +1186,7 @@ static void test_write_cache_saveable(void)
     r->f.oncs = 4 | 0x10;
     r->f.feature_caps[6] = 0x1;
     CHECK(start(r) == ANS_OK);
-    CHECK(count_cmds(&r->f, 0, 0x0a) == 0);
+    CHECK(count_feature(r, 0x0a, 6) == 0);
     CHECK(!info->wc_saveable);
     stop(r);
     r->f.oncs = 4;
@@ -1157,7 +1197,7 @@ static void test_write_cache_saveable(void)
 
     /* the M4 (R47): ONCS 4, no Select field: not asked */
     CHECK(start(r) == ANS_OK);
-    CHECK(count_cmds(&r->f, 0, 0x0a) == 0);
+    CHECK(count_feature(r, 0x0a, 6) == 0);
     CHECK(!info->wc_saveable && info->vs == 0x00010400);
     stop(r);
 
@@ -1165,8 +1205,8 @@ static void test_write_cache_saveable(void)
     r->f.oncs = 4 | 0x10;
     r->f.feature_caps[6] = 0x1;
     CHECK(start(r) == ANS_OK);
-    CHECK(count_cmds(&r->f, 0, 0x0a) == 1);
-    const struct fake_cmd_record *c = fake_last_cmd(&r->f, 0, 0x0a);
+    CHECK(count_feature(r, 0x0a, 6) == 1);
+    const struct fake_cmd_record *c = last_feature(r, 0x0a, 6);
     CHECK(c && c->cdw10 == 0x306 && c->nsid == 0 && c->cdw11 == 0 && c->flags == 0);
     CHECK(info->wc_saveable);
     stop(r);
@@ -1196,23 +1236,215 @@ static void test_write_cache_saveable(void)
         {0x00000100, 1, 1}, {0x00000000, 1, 0}, {0x00010400, 0, 0},
     };
     for (unsigned i = 0; i < sizeof(v) / sizeof(v[0]); i++) {
-        uint32_t asked = count_cmds(&r->f, 0, 0x0a);
+        uint32_t asked = count_feature(r, 0x0a, 6);
         r->f.vs = v[i].vs;
         r->f.vwc = v[i].vwc;
         CHECK(start(r) == ANS_OK);
-        CHECK(count_cmds(&r->f, 0, 0x0a) - asked == v[i].asked);
+        CHECK(count_feature(r, 0x0a, 6) - asked == v[i].asked);
         CHECK(info->wc_saveable == (v[i].asked != 0));
         stop(r);
     }
     rig_finish(r);
 
-    /* no answer: the start fails as for any other of its admin commands */
+    /* no answer: it cannot be saved, and the start goes on without the question */
     r = rig_new(3, false);
     r->cfg.steps = ANS_START_STORNVME;
     r->f.oncs = 4 | 0x10;
-    r->f.hang_admin_opcode = 0x0a;
-    check_failed_start(r, ANS_ERR_TIMEOUT,
-                       "timeout while waiting for write cache capabilities", 3);
+    r->f.hang_feature = 6;
+    CHECK(start(r) == ANS_OK);
+    CHECK(count_feature(r, 0x0a, 6) == 1); /* asked once */
+    CHECK(!ans_get_info(&r->core)->wc_saveable);
+    CHECK(env_logged(&r->env, "timeout while waiting for write cache capabilities"));
+    CHECK(env_logged(&r->env, "trying again without it"));
+    stop(r);
+    rig_finish(r);
+}
+
+/* Every admin command the core sent in the last start, as opcode, then cdw10 and cdw11. */
+static uint32_t admin_log(struct rig *r, struct fake_cmd_record *out, uint32_t max)
+{
+    uint32_t n = 0;
+
+    for (uint32_t i = 0; i < r->f.ncmds && n < max; i++)
+        if (r->f.cmds[i].queue == 0)
+            out[n++] = r->f.cmds[i];
+    return n;
+}
+
+static void test_stornvme_start(void)
+{
+    struct fake_cmd_record c[32];
+    struct rig *r = rig_new(3, false);
+    const struct ans_info *info = ans_get_info(&r->core);
+    uint32_t n;
+
+    /* the firmware's start: identify, the queues, nothing else; CC as it found it */
+    r->f.rab = 3;
+    r->f.cntlid = 0xa15c;
+    CHECK(start(r) == ANS_OK);
+    CHECK(info->cntlid == 0xa15c && info->rab == 3);
+    CHECK(count_cmds(&r->f, 0, 0x09) == 0 && count_cmds(&r->f, 0, 0x0a) == 0);
+    n = admin_log(r, c, 32);
+    CHECK(n == 6 && c[0].cdw10 == 1 && c[1].opcode == 6 && c[1].cdw10 == 0 && c[4].opcode == 5 &&
+          c[5].opcode == 1 && c[5].cdw11 == (1u | (1u << 16)));
+    CHECK(info->cap == 0 && info->temp_threshold == 0xffff);
+    stop(r);
+    r->f.ncmds = 0;
+
+    /* stornvme's, in its order */
+    r->cfg.steps = ANS_START_STORNVME;
+    r->f.features[4] = 353; /* the over temperature threshold, kelvin */
+    memcpy(r->f.cs_data, "\x01\x02\x03\x80\x00\x10\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00", 16);
+    r->f.cs_status = 0;
+    CHECK(start(r) == ANS_OK);
+    n = admin_log(r, c, 32);
+    CHECK(n == 11);
+    CHECK(c[0].opcode == 6 && c[0].cdw10 == 1);                              /* controller */
+    CHECK(c[1].opcode == 6 && c[1].cdw10 == 6 && c[1].nsid == 0xffffffffu && c[1].cdw11 == 0);
+    CHECK(c[2].opcode == 6 && c[2].cdw10 == 0 && c[2].nsid == 1);
+    CHECK(c[5].opcode == 9 && c[5].cdw10 == 7 && c[5].cdw11 == 0);           /* queues */
+    CHECK(c[6].opcode == 9 && c[6].cdw10 == 8 && c[6].cdw11 == 0);           /* coalescing */
+    CHECK(c[7].opcode == 9 && c[7].cdw10 == 1 && c[7].cdw11 == 3);           /* arbitration */
+    CHECK(c[8].opcode == 5 && c[9].opcode == 1 && c[9].cdw11 == (1u | (2u << 1) | (1u << 16)));
+    CHECK(c[10].opcode == 0x0a && c[10].cdw10 == 4 && c[10].cdw11 == 0);     /* temperature */
+    CHECK(info->temp_threshold == 353);
+    CHECK(info->vsl == 1 && info->wzsl == 2 && info->wusl == 3 && info->dmrl == 0x80 &&
+          info->dmrsl == 0x1000 && info->dmsl == 1ull << 32);
+    CHECK(info->cap == r->f.cap);
+    CHECK((r->f.nvme_cc & 0xffffffu & ~1u) == 0x460000u);
+    stop(r);
+
+    /* the arbitration burst is at most 7; CAP bit 43 asks for the I/O command sets */
+    r->f.rab = 200;
+    r->f.cap |= 1ull << 43;
+    CHECK(start(r) == ANS_OK);
+    CHECK(fake_last_cmd(&r->f, 0, 0x09)->cdw11 == 7);
+    CHECK((r->f.nvme_cc & 0x70) == 0x60);
+    stop(r);
+    rig_finish(r);
+
+    /* a command set answer with an error changes no limit, the start goes on */
+    r = rig_new(3, false);
+    r->cfg.steps = ANS_START_STORNVME;
+    CHECK(start(r) == ANS_OK);
+    CHECK(ans_get_info(&r->core)->dmrl == 0 && ans_get_info(&r->core)->dmsl == 0);
+    CHECK(env_logged(&r->env, "identify command set: status 0x2"));
+    stop(r);
+    rig_finish(r);
+
+    /* the optional ones failing one by one, and the temperature then unknown */
+    static const int opt[] = {8, 1, 4};
+    for (unsigned i = 0; i < 3; i++) {
+        r = rig_new(3, false);
+        r->cfg.steps = ANS_START_STORNVME;
+        r->f.fail_feature = opt[i];
+        CHECK(start(r) == ANS_OK);
+        CHECK(opt[i] != 4 || ans_get_info(&r->core)->temp_threshold == 0xffff);
+        stop(r);
+        rig_finish(r);
+    }
+    /* the number of queues must be granted */
+    r = rig_new(3, false);
+    r->cfg.steps = ANS_START_STORNVME;
+    r->f.fail_feature = 7;
+    check_failed_start(r, ANS_ERR_DEVICE, "set number of queues command failed with", 1);
+    rig_finish(r);
+}
+
+/* An optional command that is never answered: the start runs again without it, for good. */
+static void test_optional_not_answered(void)
+{
+    static const struct {
+        int feature; /* -1: CNS 06h */
+        uint8_t opcode;
+    } t[] = {{8, 0x09}, {1, 0x09}, {4, 0x0a}, {-1, 0x06}};
+
+    for (unsigned i = 0; i < 4; i++) {
+        struct rig *r = rig_new(3, false);
+
+        r->cfg.steps = ANS_START_STORNVME;
+        r->f.hang_feature = t[i].feature;
+        r->f.hang_cs = t[i].feature < 0;
+        CHECK(start(r) == ANS_OK);
+        CHECK(env_logged(&r->env, "trying again without it"));
+        uint32_t sent = t[i].feature < 0 ? 1 : 0;
+        for (uint32_t k = 0; k < r->f.ncmds; k++)
+            if (r->f.cmds[k].queue == 0 && r->f.cmds[k].opcode == t[i].opcode && t[i].feature >= 0 &&
+                (r->f.cmds[k].cdw10 & 0xff) == (uint32_t)t[i].feature)
+                sent++;
+        CHECK(sent == 1); /* once; not at the start that worked */
+        stop(r);
+        r->f.ncmds = 0;
+        /* left out from now on */
+        CHECK(start(r) == ANS_OK);
+        for (uint32_t k = 0; k < r->f.ncmds; k++)
+            CHECK(!(r->f.cmds[k].queue == 0 && r->f.cmds[k].opcode == t[i].opcode &&
+                    t[i].feature >= 0 && (r->f.cmds[k].cdw10 & 0xff) == (uint32_t)t[i].feature));
+        stop(r);
+        rig_finish(r);
+    }
+    /* the number of queues is not optional */
+    struct rig *r = rig_new(3, false);
+    r->cfg.steps = ANS_START_STORNVME;
+    r->f.hang_feature = 7;
+    check_failed_start(r, ANS_ERR_TIMEOUT, "timeout while waiting for set number of queues", 3);
+    rig_finish(r);
+}
+
+/* The write cache setting the owner made, set again when the controller cannot save it. */
+static void test_write_cache_kept(void)
+{
+    static const struct {
+        enum ans_write_cache wc;
+        uint8_t vwc;
+        uint32_t caps; /* of feature 6, asked when ONCS says so */
+        uint16_t oncs;
+        int sent;      /* -1: not; else what it sets */
+    } t[] = {
+        {ANS_WC_LEAVE, 1, 0, 4, -1},       {ANS_WC_OFF, 1, 0, 4, 0}, {ANS_WC_ON, 1, 0, 4, 1},
+        {ANS_WC_OFF, 0, 0, 4, -1},         {ANS_WC_OFF, 1, 0, 0x14, 0},
+        {ANS_WC_OFF, 1, 1, 0x14, -1},      {ANS_WC_ON, 1, 1, 4, 1},
+    };
+
+    for (unsigned i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        struct rig *r = rig_new(3, false);
+        uint32_t n = 0;
+
+        r->cfg.steps = ANS_START_STORNVME;
+        r->cfg.write_cache = t[i].wc;
+        r->f.vwc = t[i].vwc;
+        r->f.oncs = t[i].oncs;
+        r->f.feature_caps[6] = t[i].caps;
+        CHECK(start(r) == ANS_OK);
+        for (uint32_t k = 0; k < r->f.ncmds; k++)
+            if (r->f.cmds[k].queue == 0 && r->f.cmds[k].opcode == 0x09 && r->f.cmds[k].cdw10 == 6) {
+                n++;
+                CHECK(t[i].sent == (int)r->f.cmds[k].cdw11); /* no SV */
+            }
+        CHECK(n == (t[i].sent >= 0 ? 1u : 0u));
+        stop(r);
+        rig_finish(r);
+    }
+    /* a start without stornvme's steps leaves it alone */
+    struct rig *r = rig_new(3, false);
+    r->cfg.write_cache = ANS_WC_OFF;
+    CHECK(start(r) == ANS_OK);
+    CHECK(count_cmds(&r->f, 0, 0x09) == 0);
+    stop(r);
+    rig_finish(r);
+}
+
+static void test_fatal(void)
+{
+    struct rig *r = rig_new(3, false);
+    CHECK(!ans_fatal(&r->core));
+    CHECK(start(r) == ANS_OK);
+    CHECK(!ans_fatal(&r->core));
+    r->f.nvme_csts |= 2;
+    CHECK(ans_fatal(&r->core));
+    r->f.nvme_csts &= ~2u;
+    stop(r);
+    CHECK(!ans_fatal(&r->core));
     rig_finish(r);
 }
 
@@ -1390,6 +1622,36 @@ static void test_halt_during_start(void)
     CHECK((r->f.cpu_control & 0x10) == 0);
     CHECK(fake_live_env_blocks(&r->f) == 0);
     rig_finish(r);
+}
+
+/*
+ * The halt in every one of the waits of stornvme's start: nothing is written to the
+ * controller after it (a write to one that is off would be a violation).
+ */
+static void test_halt_anywhere(void)
+{
+    uint32_t k, halted = 0;
+
+    for (k = 1; k < 200; k++) {
+        struct rig *r = rig_new(3, (k & 1) != 0);
+        int ret;
+
+        r->cfg.steps = ANS_START_STORNVME;
+        r->env.halt_at_wait = k;
+        ret = start(r);
+        if (ret == ANS_OK) { /* there are fewer waits than k */
+            stop(r);
+            rig_finish(r);
+            break;
+        }
+        halted++;
+        CHECK(ret == ANS_ERR_STATE);
+        CHECK(ans_get_state(&r->core) == ANS_FAILED);
+        CHECK((r->f.nvme_cc & 1) == 0 && (r->f.cpu_control & 0x10) == 0);
+        CHECK(fake_live_env_blocks(&r->f) == 0);
+        rig_finish(r);
+    }
+    CHECK(halted > 5 && k < 200);
 }
 
 /* The halt before the RTKit handshake is through: RUN and the reset only, no NVMe. */
@@ -1884,6 +2146,10 @@ static const struct test tests[] = {
     {"admin_cancelled", test_admin_cancelled},
     {"namespaces", test_namespaces},
     {"write_cache_saveable", test_write_cache_saveable},
+    {"stornvme_start", test_stornvme_start},
+    {"optional_not_answered", test_optional_not_answered},
+    {"write_cache_kept", test_write_cache_kept},
+    {"fatal", test_fatal},
     {"start_retried", test_start_retried},
     {"recover_read_hangs", test_recover_read_hangs},
     {"recover_controller_dead", test_recover_controller_dead},
@@ -1901,6 +2167,7 @@ static const struct test tests[] = {
     {"sleep_never_acked", test_sleep_never_acked},
     {"read_hangs_then_halt", test_read_hangs_then_halt},
     {"halt_during_start", test_halt_during_start},
+    {"halt_anywhere", test_halt_anywhere},
     {"halt_before_handshake", test_halt_before_handshake},
     {"halt_states", test_halt_states},
     {"halt_during_allocation", test_halt_during_allocation},

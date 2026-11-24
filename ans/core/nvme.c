@@ -14,20 +14,30 @@
 #define NVME_TIMEOUT          1000000
 #define NVME_ENABLE_TIMEOUT   5000000
 #define NVME_SHUTDOWN_TIMEOUT 5000000
+#define NVME_CAP_TO_STEP 500000 /* microseconds per unit of CAP.TO */
 #define RTKIT_TIMEOUT         1000000 /* m1n1: USEC_PER_SEC for HELLO and the endpoint map */
 #define BOOT_STATUS_TIMEOUT   1000000
 
 /* How long one wait for the coprocessor or the controller lasts. */
 #define ANS_WAIT_STEP 50
 
+/* What stornvme waits for an admin command while it starts (findings/0092 conclusion 5). */
+#define NVME_TIMEOUT_STORNVME 10000000
+#define NVME_CC_STALL         5000 /* between writing CC and setting EN (0x140003a40) */
+
 #define NVME_QUEUE_SIZE 64
 
+#define NVME_CAP 0x00 /* 64 bits: timeouts and capabilities */
+#define NVME_CAP_TO GENMASK(31, 24)  /* bits of the low half: worst case of CSTS.RDY, 500 ms */
+#define NVME_CAP_HI_CSI BIT(43 - 32) /* bits of the high half: the I/O command sets */
 #define NVME_VS 0x08
 
 #define NVME_CC            0x14
 #define NVME_CC_SHN        GENMASK(15, 14)
 #define NVME_CC_SHN_NORMAL 1
 #define NVME_CC_EN         BIT(0)
+#define NVME_CC_STORNVME   0x460000u /* IOCQES 4 (16 B), IOSQES 6 (64 B), 4 KiB pages */
+#define NVME_CC_CSS_CSI    (6u << 4) /* CC.CSS 110b: the I/O command sets of CAP bit 43 */
 
 #define NVME_CSTS             0x1c
 #define NVME_CSTS_SHST        GENMASK(3, 2)
@@ -67,11 +77,18 @@
 #define NVME_ADMIN_CMD_IDENTIFY  0x06
 #define NVME_QUEUE_CONTIGUOUS    BIT(0)
 #define NVME_CQ_IRQ_ENABLED      BIT(1)
+#define NVME_QUEUE_PRIO_MEDIUM   (2u << 1)
 
 #define NVME_ID_CNS_NS   0x00
 #define NVME_ID_CNS_CTRL 0x01
 
+#define NVME_ADMIN_CMD_SET_FEATURES 0x09
 #define NVME_ADMIN_CMD_GET_FEATURES 0x0a
+#define NVME_ID_CNS_CMD_SET         0x06 /* identify for an I/O command set */
+#define NVME_FEAT_ARBITRATION       0x01
+#define NVME_FEAT_TEMPERATURE       0x04
+#define NVME_FEAT_QUEUES            0x07
+#define NVME_FEAT_COALESCING        0x08
 #define NVME_FEAT_VWC               0x06
 #define NVME_FEAT_SEL_SUPPORTED     (3u << 8) /* SEL: the supported capabilities */
 #define NVME_FEAT_CAP_SAVEABLE      BIT(0)
@@ -481,23 +498,92 @@ static bool admin_done(struct ans_core *core)
 /* ----------------------------------------------------------------------------- */
 /* Controller steps                                                                */
 
+/*
+ * How long the core waits, at least as long as it always did (the first is of a stop, the
+ * second of a start): what stornvme waits at a start where that is longer (findings/0092
+ * conclusion 5). The limits of a stop stay.
+ */
+static uint32_t admin_timeout(const struct ans_core *core)
+{
+    return core->config.steps == ANS_START_STORNVME && !core->teardown ? NVME_TIMEOUT_STORNVME
+                                                                      : NVME_TIMEOUT;
+}
+
+static uint32_t rdy_timeout(const struct ans_core *core, uint32_t floor)
+{
+    uint32_t to = 0;
+
+    /* stornvme waits CAP.TO; the controller's own worst case, no shorter than ours was */
+    if (core->config.steps == ANS_START_STORNVME && !core->teardown)
+        to = (uint32_t)FIELD_GET(NVME_CAP_TO, core->info.cap) * NVME_CAP_TO_STEP;
+    return to > floor ? to : floor;
+}
+
+static uint32_t shutdown_timeout(const struct ans_core *core)
+{
+    /* RTD3E, how long the controller says shutting down takes; stornvme waits that long */
+    if (core->config.steps == ANS_START_STORNVME && core->info.rtd3e > NVME_SHUTDOWN_TIMEOUT)
+        return core->info.rtd3e;
+    return NVME_SHUTDOWN_TIMEOUT;
+}
+
+/* Lets usec pass. Gives up as ans_wait() does, for nothing is written after ans_halt(). */
+static int nvme_stall(struct ans_core *core, uint32_t usec)
+{
+    uint32_t halts = core->halts;
+
+    while (usec) {
+        uint32_t spent = ans_env_wait(core->env, usec);
+
+        ans_pump(core);
+        if (rtkit_crashed(core)) {
+            ans_log(core, "nvme: coprocessor crashed before CC.EN");
+            core->state = ANS_CRASHED;
+            return ANS_ERR_CRASHED;
+        }
+        if (core->halts != halts) {
+            ans_log(core, "nvme: the core was halted before CC.EN");
+            return ANS_ERR_STATE;
+        }
+        if (spent == 0)
+            spent = 1;
+        usec = spent >= usec ? 0 : usec - spent;
+    }
+    return ANS_OK;
+}
+
 static int nvme_ctrl_disable(struct ans_core *core)
 {
     ans_clear32(core, ANS_RGN_NVME, NVME_CC, NVME_CC_EN);
-    return ans_wait(core, csts_not_ready, NVME_TIMEOUT, "CSTS.RDY to clear");
+    return ans_wait(core, csts_not_ready, rdy_timeout(core, NVME_TIMEOUT), "CSTS.RDY to clear");
 }
 
+/* stornvme writes CC whole, then stalls, then sets EN (0x140003a40); so does Linux. */
 static int nvme_ctrl_enable(struct ans_core *core)
 {
-    ans_mask32(core, ANS_RGN_NVME, NVME_CC, NVME_CC_SHN, NVME_CC_EN);
-    return ans_wait(core, csts_ready, NVME_ENABLE_TIMEOUT, "CSTS.RDY to be set");
+    if (core->config.steps == ANS_START_STORNVME) {
+        uint32_t cc = NVME_CC_STORNVME;
+        int r;
+
+        if ((core->info.cap >> 43) & 1) /* the I/O command sets: as stornvme, as Linux */
+            cc |= NVME_CC_CSS_CSI;
+        ans_write32(core, ANS_RGN_NVME, NVME_CC, cc);
+        r = nvme_stall(core, NVME_CC_STALL);
+        if (r)
+            return r;
+        ans_write32(core, ANS_RGN_NVME, NVME_CC, cc | (uint32_t)NVME_CC_EN);
+    } else {
+        ans_mask32(core, ANS_RGN_NVME, NVME_CC, NVME_CC_SHN, NVME_CC_EN);
+    }
+    return ans_wait(core, csts_ready, rdy_timeout(core, NVME_ENABLE_TIMEOUT),
+                    "CSTS.RDY to be set");
 }
 
 static int nvme_ctrl_shutdown(struct ans_core *core)
 {
     ans_mask32(core, ANS_RGN_NVME, NVME_CC, NVME_CC_SHN,
                FIELD_PREP(NVME_CC_SHN, NVME_CC_SHN_NORMAL));
-    return ans_wait(core, csts_shutdown_done, NVME_SHUTDOWN_TIMEOUT, "controller shutdown");
+    return ans_wait(core, csts_shutdown_done, shutdown_timeout(core), "controller shutdown");
 }
 
 /*
@@ -534,7 +620,7 @@ static int nvme_run_admin(struct ans_core *core, const struct ans_nvme_cmd *cmd,
 /* An admin command of ans_start()'s or ans_stop()'s own: an error status is a failure. */
 static int nvme_admin(struct ans_core *core, const struct ans_nvme_cmd *cmd, const char *what)
 {
-    int r = nvme_run_admin(core, cmd, NVME_TIMEOUT, what, false);
+    int r = nvme_run_admin(core, cmd, admin_timeout(core), what, false);
 
     if (r == ANS_OK && core->nvme.admin_status) {
         ans_log(core, "nvme: %s command failed with status 0x%x", what,
@@ -544,6 +630,33 @@ static int nvme_admin(struct ans_core *core, const struct ans_nvme_cmd *cmd, con
     if (r)
         ans_log(core, "nvme: %s command failed", what);
     return r;
+}
+
+/*
+ * One of the commands whose failure stornvme does not mind (findings/0092 conclusion 7):
+ * an error is noted, *ok tells of it. One that is not answered at all cannot be waited out
+ * here, the single admin slot being still with the controller: the start fails, and
+ * ans_start() runs it again without it. stornvme goes on.
+ */
+static int nvme_optional(struct ans_core *core, enum ans_optional_step step,
+                         const struct ans_nvme_cmd *cmd, const char *what, bool *ok)
+{
+    int r;
+
+    *ok = false;
+    if (core->skip_steps & (uint32_t)step) {
+        ans_log(core, "nvme: %s left out, it was not answered before", what);
+        return ANS_OK;
+    }
+    r = nvme_run_admin(core, cmd, admin_timeout(core), what, false);
+    if (r == ANS_ERR_TIMEOUT)
+        core->no_answer = (uint32_t)step;
+    if (r)
+        return r;
+    if (core->nvme.admin_status)
+        ans_log(core, "nvme: %s: status 0x%x", what, (unsigned)core->nvme.admin_status);
+    *ok = core->nvme.admin_status == 0;
+    return ANS_OK;
 }
 
 static void nvme_cmd_zero(struct ans_nvme_cmd *cmd)
@@ -613,6 +726,9 @@ static int identify_controller(struct ans_core *core)
     /* MDTS is a power of two in units of the minimum page size, 4 KiB here */
     info->mdts_bytes = (mdts == 0 || mdts > 19) ? 0 : (NVME_PAGE << mdts);
     info->version = ans_dma_read32(core, page, 80);
+    info->rtd3e = ans_dma_read32(core, page, 88);
+    info->rab = ans_dma_read8(core, page, 72);
+    info->cntlid = identify16(core, 78);
     info->oacs = identify16(core, 256);
     info->frmw = ans_dma_read8(core, page, 260);
     info->lpa = ans_dma_read8(core, page, 261);
@@ -632,7 +748,43 @@ static int identify_controller(struct ans_core *core)
             info->mdts_bytes, info->vwc, info->oncs, info->oacs);
     ans_log(core, "nvme: LPA 0x%x, FRMW 0x%x, SANICAP 0x%x, FNA 0x%x, NPSS %u", info->lpa,
             info->frmw, info->sanicap, info->fna, info->npss);
-    ans_log(core, "nvme: VS 0x%x, VER 0x%x", info->vs, info->version);
+    ans_log(core, "nvme: VS 0x%x, VER 0x%x, CAP 0x%llx, RTD3E %u us, RAB %u", info->vs,
+            info->version, (unsigned long long)info->cap, info->rtd3e, info->rab);
+    return ANS_OK;
+}
+
+/*
+ * The NVM command set's identify data (CNS 06h), as stornvme asks for it at every start:
+ * after the controller's, for the namespace number FFFFFFFFh and command set 0
+ * (NVMeGetControllerIoCommandSetIdentify 0x140026908). Without an answer the limits of
+ * before stay. The page is cleared, so that a success without data reads as none said.
+ */
+static int identify_command_set(struct ans_core *core)
+{
+    const struct ans_dma *page = &core->nvme.identify;
+    struct ans_info *info = &core->info;
+    struct ans_nvme_cmd cmd;
+    bool ok;
+    int r;
+
+    ans_dma_write64(core, page, 0, 0);
+    ans_dma_write64(core, page, 8, 0);
+    nvme_cmd_zero(&cmd);
+    cmd.opcode = NVME_ADMIN_CMD_IDENTIFY;
+    cmd.nsid = NVME_NSID_ALL;
+    cmd.prp1 = page->dva;
+    cmd.cdw10 = NVME_ID_CNS_CMD_SET;
+    r = nvme_optional(core, ANS_STEP_COMMAND_SET, &cmd, "identify command set", &ok);
+    if (r || !ok)
+        return r;
+    info->vsl = ans_dma_read8(core, page, 0);
+    info->wzsl = ans_dma_read8(core, page, 1);
+    info->wusl = ans_dma_read8(core, page, 2);
+    info->dmrl = ans_dma_read8(core, page, 3);
+    info->dmrsl = ans_dma_read32(core, page, 4);
+    info->dmsl = ans_dma_read64(core, page, 8);
+    ans_log(core, "nvme: command set limits: DMRL %u, DMRSL 0x%x, DMSL 0x%llx", info->dmrl,
+            info->dmrsl, (unsigned long long)info->dmsl);
     return ANS_OK;
 }
 
@@ -686,25 +838,34 @@ static int identify_namespace(struct ans_core *core, uint32_t nsid)
 /*
  * The controller and every namespace up to NN, one by one: Linux does not ask Apple's
  * controllers for the list of active ones either (findings/0090 conclusion 2). One that
- * cannot be identified is left out, except the first, which is the disk.
+ * cannot be identified is left out. The first is the disk: without it the start fails,
+ * except with ANS_START_STORNVME (stornvme starts with any namespaces or none).
  */
 static int nvme_identify(struct ans_core *core)
 {
     struct ans_info *info = &core->info;
+    bool need_first = core->config.steps == ANS_START_PLAIN;
     int r = identify_controller(core);
 
     if (r)
         return r;
+    if (core->config.steps == ANS_START_STORNVME) {
+        r = identify_command_set(core);
+        if (r)
+            return r;
+    }
     if (info->nn > ANS_MAX_NAMESPACES)
         ans_log(core, "nvme: namespaces above %u are left out", ANS_MAX_NAMESPACES);
     for (uint32_t nsid = 1; nsid <= info->nn && nsid <= ANS_MAX_NAMESPACES; nsid++) {
         r = identify_namespace(core, nsid);
-        if (r && (nsid == 1 || core->nvme.admin == ANS_ADMIN_LOST || core->state != ANS_STARTING))
+        if (r && ((nsid == 1 && need_first) || core->nvme.admin == ANS_ADMIN_LOST ||
+                  core->state != ANS_STARTING))
             return r;
     }
     if (!core->ns[0].usable) {
         ans_log(core, "nvme: namespace 1 cannot be used");
-        return ANS_ERR_DEVICE;
+        if (need_first)
+            return ANS_ERR_DEVICE;
     }
     info->blocks = core->ns[0].blocks;
     info->block_size = core->ns[0].block_size;
@@ -725,10 +886,10 @@ static int nvme_identify(struct ans_core *core)
 
 /*
  * Whether the volatile write cache feature can be saved, asked as stornvme asks
- * (NVMeControllerGetFeaturesSupportedCacheCapabilities), so only for ANS_START_STORNVME:
- * only with a volatile write cache,
+ * (NVMeControllerGetFeaturesSupportedCacheCapabilities): only with a volatile write cache,
  * a version register above 1.0 and ONCS saying Get Features takes a Select field; Get
- * Features 06h with SEL 3, no namespace, no data. Answered with an error, it cannot.
+ * Features 06h with SEL 3, no namespace, no data. Answered with an error, or not at all, it
+ * cannot.
  */
 static int nvme_wc_saveable(struct ans_core *core)
 {
@@ -736,25 +897,86 @@ static int nvme_wc_saveable(struct ans_core *core)
     struct ans_nvme_cmd cmd;
     uint32_t major = info->vs >> 16;
     uint32_t minor = (info->vs >> 8) & 0xff;
+    bool ok;
     int r;
 
     info->wc_saveable = false;
-    if (core->config.steps != ANS_START_STORNVME || !(info->vwc & 1) ||
-        (major <= 1 && minor == 0) || !(info->oncs & NVME_ONCS_SAVE_SELECT))
+    if (!(info->vwc & 1) || (major <= 1 && minor == 0) || !(info->oncs & NVME_ONCS_SAVE_SELECT))
         return ANS_OK;
     nvme_cmd_zero(&cmd);
     cmd.opcode = NVME_ADMIN_CMD_GET_FEATURES;
     cmd.cdw10 = NVME_FEAT_VWC | NVME_FEAT_SEL_SUPPORTED;
-    r = nvme_run_admin(core, &cmd, NVME_TIMEOUT, "write cache capabilities", false);
+    r = nvme_optional(core, ANS_STEP_SAVEABLE, &cmd, "write cache capabilities", &ok);
     if (r)
         return r;
-    if (core->nvme.admin_status)
-        ans_log(core, "nvme: write cache capabilities: status 0x%x",
-                (unsigned)core->nvme.admin_status);
-    else
+    if (ok)
         info->wc_saveable = (core->nvme.admin_result & NVME_FEAT_CAP_SAVEABLE) != 0;
     ans_log(core, "nvme: write cache setting %s be saved", info->wc_saveable ? "can" : "cannot");
     return ANS_OK;
+}
+
+static void feature_cmd(struct ans_nvme_cmd *cmd, uint8_t opcode, uint32_t feature,
+                        uint32_t cdw11)
+{
+    nvme_cmd_zero(cmd);
+    cmd->opcode = opcode;
+    cmd->cdw10 = feature;
+    cmd->cdw11 = cdw11;
+}
+
+/*
+ * What stornvme sends between the identification and the I/O queues
+ * (NVMeControllerInitPart2 0x140004db0): the number of I/O queues, which must be granted;
+ * interrupt coalescing (none) and the arbitration burst, whose outcome does not matter. One
+ * queue pair only, all Apple's controllers have.
+ */
+static int nvme_before_queues(struct ans_core *core)
+{
+    struct ans_nvme_cmd cmd;
+    uint32_t burst = core->info.rab < 7 ? core->info.rab : 7;
+    bool ok;
+    int r;
+
+    feature_cmd(&cmd, NVME_ADMIN_CMD_SET_FEATURES, NVME_FEAT_QUEUES, 0);
+    r = nvme_admin(core, &cmd, "set number of queues");
+    if (r)
+        return r;
+    feature_cmd(&cmd, NVME_ADMIN_CMD_SET_FEATURES, NVME_FEAT_COALESCING, 0);
+    r = nvme_optional(core, ANS_STEP_COALESCING, &cmd, "set interrupt coalescing", &ok);
+    if (r)
+        return r;
+    feature_cmd(&cmd, NVME_ADMIN_CMD_SET_FEATURES, NVME_FEAT_ARBITRATION, burst);
+    return nvme_optional(core, ANS_STEP_ARBITRATION, &cmd, "set arbitration", &ok);
+}
+
+/*
+ * What it sends once the I/O queues are made (the end of NVMeControllerInitPart2 and
+ * NVMeControllerInitPart3 0x140005110): whether the write cache setting can be saved, the
+ * over temperature threshold, and the write cache setting again when it cannot be saved and
+ * the owner made one. Skipped here, with the reasons in findings/0092: log pages C0h, C1h,
+ * feature D0h and the asynchronous event configuration.
+ */
+static int nvme_after_queues(struct ans_core *core)
+{
+    struct ans_info *info = &core->info;
+    struct ans_nvme_cmd cmd;
+    bool ok;
+    int r = nvme_wc_saveable(core);
+
+    if (r)
+        return r;
+    feature_cmd(&cmd, NVME_ADMIN_CMD_GET_FEATURES, NVME_FEAT_TEMPERATURE, 0);
+    r = nvme_optional(core, ANS_STEP_TEMPERATURE, &cmd, "get temperature threshold", &ok);
+    if (r)
+        return r;
+    if (ok)
+        info->temp_threshold = (uint16_t)core->nvme.admin_result;
+    if (core->config.write_cache != ANS_WC_LEAVE && (info->vwc & 1) && !info->wc_saveable) {
+        feature_cmd(&cmd, NVME_ADMIN_CMD_SET_FEATURES, NVME_FEAT_VWC,
+                    core->config.write_cache == ANS_WC_ON ? 1 : 0);
+        r = nvme_optional(core, ANS_STEP_WRITE_CACHE, &cmd, "set the write cache again", &ok);
+    }
+    return r;
 }
 
 /* ----------------------------------------------------------------------------- */
@@ -795,11 +1017,23 @@ static void reset_state(struct ans_core *core)
     info->max_transfer = 0;
     info->serial[0] = info->model[0] = info->firmware[0] = '\0';
     info->nn = 0;
+    info->cap = 0;
+    info->rtd3e = 0;
+    info->rab = 0;
+    info->temp_threshold = 0xffff;
     info->wc_saveable = false;
     for (uint32_t i = 0; i < ANS_MAX_NAMESPACES; i++) {
         core->ns[i].blocks = 0;
         core->ns[i].usable = false;
     }
+}
+
+/* The capabilities register: the controller's own time limits, and the command sets. */
+static void info_cap(struct ans_core *core)
+{
+    if (core->config.steps == ANS_START_STORNVME)
+        core->info.cap = ans_read32(core, ANS_RGN_NVME, NVME_CAP) |
+                         ((uint64_t)ans_read32(core, ANS_RGN_NVME, NVME_CAP + 4) << 32);
 }
 
 static int start_steps(struct ans_core *core)
@@ -854,6 +1088,8 @@ static int start_steps(struct ans_core *core)
         return r;
     }
 
+    info_cap(core);
+
     /* setup controller and NVMMU for linear submission queue */
     ans_set32(core, ANS_RGN_NVME, NVME_LINEAR_SQ_CTRL, NVME_LINEAR_SQ_CTRL_EN);
     ans_write32(core, ANS_RGN_NVME, NVME_MAX_PEND_CMDS_CTRL,
@@ -878,9 +1114,11 @@ static int start_steps(struct ans_core *core)
     r = nvme_identify(core);
     if (r)
         return r;
-    r = nvme_wc_saveable(core);
-    if (r)
-        return r;
+    if (core->config.steps == ANS_START_STORNVME) {
+        r = nvme_before_queues(core);
+        if (r)
+            return r;
+    }
 
     /* setup IO queue */
     nvme_cmd_zero(&cmd);
@@ -900,6 +1138,8 @@ static int start_steps(struct ans_core *core)
     cmd.cdw10 = 1; /* sq id */
     cmd.cdw10 |= (NVME_QUEUE_SIZE - 1) << 16;
     cmd.cdw11 = NVME_QUEUE_CONTIGUOUS;
+    if (core->config.steps == ANS_START_STORNVME)
+        cmd.cdw11 |= NVME_QUEUE_PRIO_MEDIUM; /* as stornvme; no controller with one queue cares */
     cmd.cdw11 |= 1 << 16; /* cq id for this sq */
     r = nvme_admin(core, &cmd, "create sq");
     if (r)
@@ -914,6 +1154,8 @@ static int start_steps(struct ans_core *core)
         ans_write64_lo_hi(core, ANS_RGN_NVME, NVME_IOQ_CQES, nvme->q[ANS_NVME_IOQ].cqes.dva);
         ans_write64_lo_hi(core, ANS_RGN_NVME, NVME_IOQ_CMDS, nvme->q[ANS_NVME_IOQ].cmds.dva);
     }
+    if (core->config.steps == ANS_START_STORNVME)
+        return nvme_after_queues(core);
     return ANS_OK;
 }
 
@@ -942,6 +1184,7 @@ static void ans_teardown(struct ans_core *core)
     struct ans_nvme *nvme = &core->nvme;
     bool clean = core->state != ANS_FAILED;
 
+    core->teardown = true;
     if (core->hw >= ANS_HW_NVME_EN && !rtkit_crashed(core) && nvme_dead(core)) {
         clean = false;
         ans_clear32(core, ANS_RGN_NVME, NVME_CC, NVME_CC_EN);
@@ -982,6 +1225,7 @@ static void ans_teardown(struct ans_core *core)
     core->hw = ANS_HW_NONE;
     nvme->inflight = 0;
     ans_asc_init(core);
+    core->teardown = false;
 
     if (rtkit_crashed(core) || core->state == ANS_CRASHED)
         core->state = ANS_CRASHED;
@@ -1080,7 +1324,7 @@ int ans_start(struct ans_core *core, struct ans_env *env, const struct ans_confi
         return ANS_ERR_RUNNING;
     }
 
-    for (uint32_t tries = 0;; tries++) {
+    for (uint32_t tries = 0;;) {
         reset_state(core);
         /* what the previous owner left in the mailbox would be taken for the answer to HELLO */
         uint32_t stale = ans_asc_discard(core);
@@ -1088,6 +1332,7 @@ int ans_start(struct ans_core *core, struct ans_env *env, const struct ans_confi
             ans_log(core, "ans: discarded %u stale mailbox messages", stale);
 
         core->state = ANS_STARTING;
+        core->no_answer = 0;
         int r = start_steps(core);
         if (r == ANS_OK && core->state == ANS_STARTING) {
             core->state = ANS_READY;
@@ -1100,9 +1345,17 @@ int ans_start(struct ans_core *core, struct ans_env *env, const struct ans_confi
         /* brought down before it is tried again or given up: RUN cleared, then the reset */
         enum ans_hw reached = core->hw;
         ans_log(core, "ans: start failed (%d), bringing the controller down again", r);
+        uint32_t unanswered = core->no_answer;
         ans_teardown(core);
+        if (unanswered && core->state != ANS_CRASHED && !core->no_restart) {
+            /* a command nobody minds, not answered: the next start goes without it */
+            core->skip_steps |= unanswered;
+            ans_log(core, "ans: trying again without it");
+            continue;
+        }
         if (tries < ANS_START_RETRIES && start_retryable(core, r, reached)) {
-            ans_log(core, "ans: trying again (%u of %u)", tries + 1, ANS_START_RETRIES);
+            tries++;
+            ans_log(core, "ans: trying again (%u of %u)", tries, ANS_START_RETRIES);
             continue;
         }
         if (core->state != ANS_CRASHED)
@@ -1533,6 +1786,17 @@ bool ans_isr(struct ans_core *core, ans_done_fn *done, void *ctx)
  * flight are not completed; the caller completes them when it sees ANS_CRASHED. When the
  * conversation failed, the core only takes no more commands (ANS_FAILED, check_rtkit()).
  */
+bool ans_fatal(struct ans_core *core)
+{
+    uint32_t csts;
+
+    if (!core->env || core->hw < ANS_HW_NVME_EN || core->state == ANS_CRASHED ||
+        rtkit_crashed(core))
+        return false;
+    csts = ans_read32(core, ANS_RGN_NVME, NVME_CSTS);
+    return csts != 0xffffffffu && (csts & NVME_CSTS_CFS) != 0;
+}
+
 void ans_mbox_service(struct ans_core *core)
 {
     if (core->state != ANS_READY)

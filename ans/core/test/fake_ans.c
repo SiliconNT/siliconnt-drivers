@@ -311,7 +311,11 @@ void fake_init(struct fake *f, uint32_t sart_version)
     f->frmw = 2;
     f->sanicap = 4;
     f->vs = 0x00010400; /* not known for the M4; nothing depends on it while ONCS is 4 */
+    f->cap = (0x0aull << 24) | 0x3full; /* TO 10 (5 s), MQES 63 */
+    f->cs_status = 0x2; /* not known for the M4: invalid field, until a test says otherwise */
     f->hang_admin_opcode = -1;
+    f->hang_feature = -1;
+    f->fail_feature = -1;
     f->fail_admin_opcode = -1;
     f->a2i_capacity = 8;
     f->pmgr = 0x100000ffu; /* auto-enable, PS_ACTUAL = PS_TARGET = active */
@@ -746,6 +750,10 @@ static void fill_id_ctrl(struct fake *f, uint8_t *p, uint32_t off, uint32_t len,
     page[2] = 0x6b;
     page[3] = 0x10;
     page[77] = f->mdts;
+    page[72] = f->rab;
+    page[78] = (uint8_t)f->cntlid;
+    page[79] = (uint8_t)(f->cntlid >> 8);
+    memcpy(page + 88, &f->rtd3e, 4);
     memcpy(page + 256, &f->oacs, 2);
     page[260] = f->frmw;
     page[261] = f->lpa;
@@ -753,6 +761,15 @@ static void fill_id_ctrl(struct fake *f, uint8_t *p, uint32_t off, uint32_t len,
     memcpy(page + 516, &f->nn, 4);
     memcpy(page + 520, &f->oncs, 2);
     page[525] = f->vwc;
+    memcpy(p, page + off, len);
+}
+
+static void fill_cs_data(struct fake *f, uint8_t *p, uint32_t off, uint32_t len, void *ctx)
+{
+    uint8_t page[4096];
+    (void)ctx;
+    memset(page, 0, sizeof(page));
+    memcpy(page, f->cs_data, sizeof(f->cs_data));
     memcpy(p, page + off, len);
 }
 
@@ -872,6 +889,14 @@ static void execute(struct fake *f, int q, uint32_t tag)
             fake_post_cqe(f, q, tag, 0x2);
             return;
         }
+        if ((opcode == 0x09 || opcode == 0x0a) && (int)(cdw10 & 0xff) == f->hang_feature)
+            return;
+        if (opcode == 0x06 && cdw10 == 6 && f->hang_cs)
+            return;
+        if ((opcode == 0x09 || opcode == 0x0a) && (int)(cdw10 & 0xff) == f->fail_feature) {
+            fake_post_cqe(f, q, tag, 0x2);
+            return;
+        }
         uint32_t result = 0;
         switch (opcode) {
             case 0x05:
@@ -888,8 +913,8 @@ static void execute(struct fake *f, int q, uint32_t tag)
                 break;
             case 0x01:
                 if (f->iosq_made || !f->iocq_made || (cdw10 & 0xffff) != 1 ||
-                    (cdw10 >> 16) != QSIZE - 1 || cdw11 != (1u | (1u << 16)) || nsid != 0 ||
-                    !fake_mem_at(f, prp1, QSIZE * 64)) {
+                    (cdw10 >> 16) != QSIZE - 1 || (cdw11 & ~6u) != (1u | (1u << 16)) ||
+                    nsid != 0 || !fake_mem_at(f, prp1, QSIZE * 64)) {
                     fake_violation(f, "bad create SQ: cdw10 %x cdw11 %x", cdw10, cdw11);
                     status = 0x2;
                     break;
@@ -900,6 +925,10 @@ static void execute(struct fake *f, int q, uint32_t tag)
             case 0x06:
                 if (cdw10 == 1 && nsid == 0) {
                     if (!prp_write(f, prp1, prp2, 4096, fill_id_ctrl, NULL))
+                        status = 0x2;
+                } else if (cdw10 == 6) { /* the NVM command set's, for every namespace */
+                    status = nsid == 0xffffffffu ? f->cs_status : 0x0b;
+                    if (!status && !prp_write(f, prp1, prp2, 4096, fill_cs_data, NULL))
                         status = 0x2;
                 } else if (cdw10 == 0 && nsid >= 1 && nsid <= f->nn) {
                     if (nsid < FAKE_MAX_NS && f->ns_status[nsid])
@@ -1257,6 +1286,8 @@ static uint64_t nvme_read(struct fake *f, uint32_t off)
         return f->tcb_stat;
     if (off == F_VS)
         return f->vs;
+    if (off == 0x00 || off == 0x04)
+        return (uint32_t)(f->cap >> (off * 8));
     if (wide)
         return hi ? (*wide >> 32) : (uint32_t)*wide;
     if (r)

@@ -6,7 +6,7 @@
  * through ans_env.h, so the same code runs in the Windows miniport, the m1n1 test
  * guest, the model test on the host and the firmware. SiliconNT findings/0071
  * conclusions 16-24 say why it is built this way, findings/0090 conclusion 3 and
- * findings/0092 what versions 2 and 3 of the interface add.
+ * findings/0092 what versions 2 to 4 of the interface add.
  *
  * The core sends whatever NVMe command its caller wants; it checks only what the
  * hardware needs (tags, memory described by PRPs, block ranges), not which command it
@@ -41,7 +41,7 @@
 #include "sart.h"
 
 /* The interface only grows; environments check this when they need something new. */
-#define ANS_CORE_API_VERSION 3
+#define ANS_CORE_API_VERSION 4
 
 /*
  * Tags 0..61 at this interface. The controller sees them as 1..62: its two queues share
@@ -90,6 +90,17 @@ enum ans_start_steps {
                             start: the Windows miniport */
 };
 
+/*
+ * The volatile write cache setting the owner made, for a controller that cannot save it
+ * (ans_info.wc_saveable): the next start would lose it, so stornvme sets it again
+ * (findings/0092 conclusion 7).
+ */
+enum ans_write_cache {
+    ANS_WC_LEAVE = 0, /* none made: the controller's default stays */
+    ANS_WC_OFF,
+    ANS_WC_ON,
+};
+
 /* What the environment tells the core. findings/0071 conclusions 19, 32. */
 struct ans_config {
     bool ioq_registers;    /* nvme-secure-bar: write 0x1200 and 0x1208 after the I/O queues are made */
@@ -100,6 +111,7 @@ struct ans_config {
                               the controller takes (its MDTS, at most ANS_MAX_TRANSFER);
                               ans_info.max_transfer says how much that is */
     enum ans_start_steps steps; /* 0 (a zeroed configuration): ANS_START_PLAIN */
+    enum ans_write_cache write_cache; /* ANS_START_STORNVME only: what ans_start() sets again */
 };
 
 /*
@@ -133,6 +145,18 @@ struct ans_info {
     uint8_t fwug;     /* firmware update granularity, 4 KiB units; 0xff: no restriction */
     bool wc_saveable; /* the controller said the volatile write cache feature can be saved,
                          asked as stornvme asks (ans_start()); false when not asked */
+    uint64_t cap;     /* the capabilities register (CAP, offset 0 of the NVMe registers) */
+    uint32_t rtd3e;   /* RTD3 entry latency, microseconds; 0 not reported */
+    uint8_t rab;      /* recommended arbitration burst */
+    uint16_t cntlid;  /* controller identifier */
+    /* ANS_START_STORNVME only: */
+    uint16_t temp_threshold; /* the over temperature threshold in effect, kelvin; 0xffff when
+                                the controller did not say */
+    /* from identify with CNS 06h, 0 when the controller did not answer it */
+    uint8_t dmrl;     /* most ranges of one dataset management command; 0: none said */
+    uint8_t vsl, wzsl, wusl;
+    uint32_t dmrsl;
+    uint64_t dmsl;    /* most blocks of one dataset management command; 0: none said */
 };
 
 /* One namespace, as ans_start() identified it. */
@@ -224,6 +248,16 @@ enum ans_hw {
     ANS_HW_IOSQ,    /* the I/O submission queue exists */
 };
 
+/* The commands of ANS_START_STORNVME whose failure stornvme does not mind (nvme.c). */
+enum ans_optional_step {
+    ANS_STEP_COMMAND_SET = 1 << 0, /* identify CNS 06h */
+    ANS_STEP_COALESCING = 1 << 1,  /* set features 08h */
+    ANS_STEP_ARBITRATION = 1 << 2, /* set features 01h */
+    ANS_STEP_SAVEABLE = 1 << 3,    /* get features 06h, SEL 3 */
+    ANS_STEP_TEMPERATURE = 1 << 4, /* get features 04h */
+    ANS_STEP_WRITE_CACHE = 1 << 5, /* set features 06h */
+};
+
 struct ans_core {
     enum ans_state state;
     enum ans_hw hw;
@@ -232,6 +266,10 @@ struct ans_core {
                                gives up */
     bool no_restart; /* the coprocessor was stopped while it was running: it does not start
                         again in this boot (R47) */
+    bool teardown;   /* bringing the controller down: the limits of a stop, not of a start */
+    uint32_t skip_steps; /* enum ans_optional_step: commands that were not answered at an
+                            earlier start, left out since */
+    uint32_t no_answer;  /* the one that ended the start now running by not being answered */
     struct ans_env *env;
     struct ans_config config;
     struct ans_info info;
@@ -297,6 +335,9 @@ struct ans_core {
  * until the controller was brought down and up again. ans_cancel_admin() makes a waiting
  * ans_admin() give up (ANS_ERR_STATE).
  *
+ * ans_fatal() whether CSTS.CFS says the controller gave up: it will not answer, and only
+ * bringing it down and up again helps. Reads a register.
+ *
  * ans_completion_read(), only from inside done: that command's completion.
  */
 int ans_probe(struct ans_core *core, struct ans_env *env);
@@ -316,6 +357,7 @@ int ans_admin(struct ans_core *core, const struct ans_nvme_cmd *cmd,
               struct ans_completion *cqe);
 void ans_cancel_admin(struct ans_core *core);
 void ans_completion_read(struct ans_core *core, int status, struct ans_completion *cqe);
+bool ans_fatal(struct ans_core *core);
 bool ans_isr(struct ans_core *core, ans_done_fn *done, void *ctx);
 void ans_mbox_service(struct ans_core *core);
 

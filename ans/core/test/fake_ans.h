@@ -103,6 +103,12 @@ struct fake {
     uint16_t oacs, oncs;
     uint32_t sanicap;
     uint32_t vs;             /* the version register, NVMe offset 8 */
+    uint64_t cap;            /* the capabilities register, offset 0 */
+    uint32_t rtd3e;          /* identify controller bytes 88-91 */
+    uint8_t rab;             /* identify controller byte 72 */
+    uint16_t cntlid;         /* identify controller bytes 78-79 */
+    uint32_t cs_status;      /* what identify CNS 06h is answered with */
+    uint8_t cs_data[16];     /* its first bytes, when that is success */
     uint32_t silent_starts;  /* the next this many starts get no HELLO */
     bool hang_io;            /* no I/O command completes */
     bool nvme_dead;          /* CSTS.CFS: the controller does nothing, until RUN is cleared */
@@ -114,6 +120,9 @@ struct fake {
     bool never_ready;        /* CSTS.RDY never comes */
     bool never_boot_status;  /* 0x1300 never shows the OK value */
     int hang_admin_opcode;   /* admin opcode that never completes, -1 none */
+    int hang_feature;        /* feature whose Get/Set Features never completes, -1 none */
+    int fail_feature;        /* feature whose Get/Set Features completes with an error */
+    bool hang_cs;            /* identify CNS 06h never completes */
     int fail_admin_opcode;   /* admin opcode that completes with an error, -1 none */
     bool hang_reads;         /* reads never complete */
     int fail_read_status;    /* status for reads, 0 success */

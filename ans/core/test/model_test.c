@@ -605,11 +605,13 @@ static void test_writes(void)
     struct buf rb = buf_new(r, 3 * 4096);
     struct ans_segment rs = {rb.dva, 3 * 4096};
     memset(&d, 0, sizeof(d));
-    CHECK(t_rw(r, 0, false, true, 1, 777, 3, &rs, 1) == ANS_OK); /* FUA ignored for reads */
+    CHECK(t_rw(r, 0, false, true, 1, 777, 3, &rs, 1) == ANS_OK); /* a read with FUA */
     poll(r, &d);
     CHECK(d.done[0] && d.status[0] == 0);
     CHECK(memcmp(rb.va, (uint8_t *)a.va + 0x1000, 0x1000) == 0);
     CHECK(memcmp((uint8_t *)rb.va + 0x1000, b.va, 0x2000) == 0);
+    c = fake_last_cmd(&r->f, 1, 0x02);
+    CHECK(c && c->cdw12 == (2u | (1u << 30)));
 
     /* FUA: cdw12 bit 30 */
     struct ans_segment one = {a.dva, 4096};
@@ -729,8 +731,10 @@ static void on_done_result(void *ctx, uint16_t tag, int status)
 {
     struct result_rec *rr = ctx;
     if (tag < 64) {
-        rr->status[tag] = status;
-        rr->result[tag] = ans_completion_result(rr->core);
+        struct ans_completion cqe;
+        ans_completion_read(rr->core, status, &cqe);
+        rr->status[tag] = cqe.status;
+        rr->result[tag] = cqe.result;
     }
     rr->count++;
 }
@@ -767,6 +771,26 @@ static void test_any_command(void)
     CHECK(r->f.ncmds == before + 252);
     const struct fake_cmd_record *c = fake_last_cmd(&r->f, 1, 0xff);
     CHECK(c && c->cdw13 == 0x1234 + 0xff && c->nsid == 1 && c->slot == 1);
+
+    /* half of a fused pair is not sent; an SGL request is sent with PRPs (the fake
+       counts any flags it gets as a violation) */
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.opcode = 0x05;
+    cmd.flags = 0x01;
+    before = r->f.ncmds;
+    CHECK(ans_command(&r->core, 0, &cmd, NULL, 0) == ANS_ERR_INVALID);
+    CHECK(r->f.ncmds == before);
+    CHECK(env_logged(&r->env, "fused command 0x05 not sent"));
+    cmd.flags = 0x40;
+    r->env.no_wait++;
+    CHECK(ans_command(&r->core, 0, &cmd, NULL, 0) == ANS_OK);
+    r->env.no_wait--;
+    fake_advance(&r->f, 10);
+    fake_tick(&r->f);
+    r->env.no_wait++;
+    ans_isr(&r->core, on_done_result, &rr);
+    r->env.no_wait--;
+    CHECK(r->f.ncmds == before + 1);
 
     /* with memory: the PRPs, and the MDTS */
     struct buf b = buf_new(r, 2 * 1024 * KIB);
@@ -815,7 +839,7 @@ static void test_admin_commands(void)
     cmd.opcode = 0x0a;
     cmd.cdw11 = 0;
     CHECK(ans_admin(&r->core, &cmd, NULL, 0, 1000000, &cqe) == ANS_OK);
-    CHECK(cqe.status == 0 && cqe.result == 1);
+    CHECK(cqe.status == 0 && cqe.result == 1 && cqe.result1 == ~1u);
 
     /* a command the controller does not know: its status, not a failure of the call */
     cmd.opcode = 0xc5;
@@ -1250,19 +1274,30 @@ static void test_buffer_request_while_running(void)
     r->f.i2a[(r->f.i2a_head + r->f.i2a_n) % FAKE_FIFO].msg0 = (1ull << 52) | (1ull << 44);
     r->f.i2a[(r->f.i2a_head + r->f.i2a_n) % FAKE_FIFO].msg1 = 4;
     r->f.i2a_n++;
+    uint32_t cpu = r->f.cpu_control;
     poll(r, &d);
     CHECK(ans_get_state(&r->core) == ANS_FAILED);
     CHECK(ans_get_stats(&r->core)->msgs_refused == 1);
     CHECK(env_logged(&r->env, "a buffer while running"));
-    /* stopped on the spot: RUN cleared, then the reset, before anyone calls ans_stop() */
-    CHECK((r->f.cpu_control & 0x10) == 0 && (r->f.nvme_cc & 1) == 0);
-    CHECK(r->f.resets == 2);
+    /* no more commands, but not stopped on the spot: that would end it for this boot */
+    CHECK(r->f.cpu_control == cpu && (r->f.nvme_cc & 1) && r->f.resets == 1);
     struct buf b = buf_new(r, 4096);
     struct ans_segment s = {b.dva, 4096};
     CHECK(t_read(r, 0, 0, 1, &s, 1) == ANS_ERR_STATE);
+    /* brought down the normal way, the coprocessor asleep first: it starts again (E1d) */
     stop(r);
-    CHECK(ans_get_state(&r->core) == ANS_FAILED);
-    CHECK((r->f.cpu_control & 0x10) == 0);
+    CHECK(env_logged(&r->env, "bringing the failed controller down"));
+    CHECK(r->f.shutdown_done && r->f.cp == CP_OFF && !r->f.wedged);
+    CHECK((r->f.cpu_control & 0x10) == 0 && r->f.resets == 2);
+    CHECK(fake_live_env_blocks(&r->f) == 0);
+    CHECK(ans_can_start(&r->core));
+    CHECK(start(r) == ANS_OK);
+    memset(&d, 0, sizeof(d));
+    CHECK(t_read(r, 0, 3, 1, &s, 1) == ANS_OK);
+    poll(r, &d);
+    CHECK(d.done[0] && d.status[0] == 0 && data_ok(b.va, 3, 4096, 4096));
+    stop(r);
+    CHECK(ans_get_state(&r->core) == ANS_OFF);
     rig_finish(r);
 }
 
@@ -1484,16 +1519,26 @@ static void test_receive_ring_overflow(void)
     CHECK(r->f.i2a_n == 0);
     CHECK(ans_get_stats(&r->core)->msgs_lost == 10);
     CHECK(env_logged(&r->env, "receive ring full"));
-    /* a lost message may have needed an answer: the core gives up */
+    /* a lost message may have needed an answer: the core takes no more commands ... */
+    uint32_t cpu = r->f.cpu_control;
     t_mbox(r);
     CHECK(ans_get_state(&r->core) == ANS_FAILED);
+    CHECK(r->f.cpu_control == cpu); /* ... but does not stop the coprocessor on the spot */
     struct buf b = buf_new(r, 4096);
     struct ans_segment s = {b.dva, 4096};
     CHECK(t_read(r, 0, 0, 1, &s, 1) == ANS_ERR_STATE);
+    /*
+     * Brought down the normal way. Here the sleep request does not get through: the 64
+     * syslog messages still to be acknowledged fill the send side too, so the coprocessor
+     * is stopped without sleeping and cannot be started again (findings/0092).
+     */
     stop(r);
+    CHECK(env_logged(&r->env, "bringing the failed controller down"));
     CHECK(ans_get_state(&r->core) == ANS_FAILED);
     CHECK((r->f.cpu_control & 0x10) == 0);
     CHECK(!r->f.needs_reset);
+    CHECK(fake_live_env_blocks(&r->f) == 0);
+    CHECK(!ans_can_start(&r->core));
     rig_finish(r);
 }
 

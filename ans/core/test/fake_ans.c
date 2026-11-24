@@ -790,7 +790,8 @@ void fake_post_cqe_result(struct fake *f, int q, uint32_t tag, uint32_t status, 
     if (!e)
         return;
     e[0] = result;
-    e[1] = e[2] = 0;
+    e[1] = ~result;
+    e[2] = 0;
     e[3] = tag | ((f->cq_phase[q] | (status << 1)) << 16);
     if (f->ncmds && f->cmds[f->ncmds - 1].queue == q && f->cmds[f->ncmds - 1].slot == tag)
         f->cmds[f->ncmds - 1].status = status;
@@ -977,8 +978,6 @@ static void execute(struct fake *f, int q, uint32_t tag)
             }
             if (opcode == 0x01 && (cdw12 & (1u << 30)))
                 f->fua_writes++;
-            if (opcode == 0x02 && (cdw12 & (1u << 30)))
-                fake_violation(f, "read with FUA");
             if (opcode == 0x02 && f->hang_reads)
                 return;
             if (opcode == 0x02 && f->fail_read_status) {

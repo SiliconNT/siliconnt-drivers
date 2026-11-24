@@ -85,6 +85,10 @@
  */
 #define NVME_ADMIN_CMD_APPLE_SART 0xd8
 
+/* Command dword 0, byte 1: FUSE (bits 0-1) and PSDT (bits 6-7, PRPs or SGLs). */
+#define NVME_CMD_FUSE 0x03u
+#define NVME_CMD_PSDT 0xc0u
+
 #define NVMMU_TCB_DMA_FROM_DEVICE BIT(0)
 #define NVMMU_TCB_DMA_TO_DEVICE   BIT(1)
 
@@ -103,6 +107,7 @@
 
 /* struct nvme_completion: result (u64), rsvd (u32), tag (u16), status (u16) */
 #define CQE_RESULT     0x00
+#define CQE_RESULT1    0x04
 #define CQE_TAG_STATUS 0x0c
 
 /* struct apple_nvmmu_tcb: opcode, dma_flags, slot_id, unk0, length (u16), ..., prp1, prp2 */
@@ -195,6 +200,15 @@ int ans_nvme_submit(struct ans_core *core, enum ans_nvme_queue queue, uint32_t s
         ans_log(core, "nvme: admin command 0xd8 needs its buffer in the SART, not sent");
         return ANS_ERR_DENIED;
     }
+    /*
+     * A fused command is half of a pair that must sit next to each other in the queue;
+     * commands go in one at a time here, from many callers, so a half would pair with
+     * whatever comes next. The data is always described with PRPs (PSDT 0).
+     */
+    if (cmd->flags & NVME_CMD_FUSE) {
+        ans_log(core, "nvme: fused command 0x%02x not sent", cmd->opcode);
+        return ANS_ERR_INVALID;
+    }
 
     struct ans_nvme_queue_mem *q = &core->nvme.q[queue];
     size_t c = (size_t)slot * NVME_CMD_SIZE;
@@ -206,7 +220,8 @@ int ans_nvme_submit(struct ans_core *core, enum ans_nvme_queue queue, uint32_t s
      * the memory came.
      */
     ans_dma_write64(core, &q->cmds, c + CMD_DW0,
-                    cmd->opcode | ((uint64_t)cmd->flags << 8) | ((uint64_t)slot << 16) |
+                    cmd->opcode | ((uint64_t)(cmd->flags & ~NVME_CMD_PSDT) << 8) |
+                        ((uint64_t)slot << 16) |
                         ((uint64_t)cmd->nsid << 32));
     ans_dma_write64(core, &q->cmds, c + CMD_PRP1, cmd->prp1);
     ans_dma_write64(core, &q->cmds, c + CMD_PRP2, cmd->prp2);
@@ -260,6 +275,8 @@ static void admin_completed(struct ans_core *core, uint32_t entry, uint32_t slot
     nvme->admin_status = status;
     nvme->admin_result = ans_dma_read32(core, &nvme->q[ANS_NVME_ADMINQ].cqes,
                                         (size_t)entry * NVME_CQE_SIZE + CQE_RESULT);
+    nvme->admin_result1 = ans_dma_read32(core, &nvme->q[ANS_NVME_ADMINQ].cqes,
+                                         (size_t)entry * NVME_CQE_SIZE + CQE_RESULT1);
     nvme->admin = ANS_ADMIN_DONE;
 }
 
@@ -600,6 +617,7 @@ static int identify_controller(struct ans_core *core)
     info->frmw = ans_dma_read8(core, page, 260);
     info->lpa = ans_dma_read8(core, page, 261);
     info->npss = ans_dma_read8(core, page, 263);
+    info->fwug = ans_dma_read8(core, page, 319);
     info->wctemp = identify16(core, 266);
     info->cctemp = identify16(core, 268);
     info->sanicap = ans_dma_read32(core, page, 328);
@@ -641,6 +659,7 @@ static int identify_namespace(struct ans_core *core, uint32_t nsid)
     uint32_t lbads = (lbaf >> 16) & 0xff;
 
     ns->nsfeat = ans_dma_read8(core, page, 24);
+    ns->lbaf = format;
     ns->dps = ans_dma_read8(core, page, 29) & 7;
     ns->rescap = ans_dma_read8(core, page, 31);
     ns->npwg = identify16(core, 64);
@@ -885,9 +904,10 @@ static void ans_teardown(struct ans_core *core)
         if (core->hw >= ANS_HW_IOCQ && !rtkit_crashed(core) &&
             nvme_delete_queue(core, NVME_ADMIN_CMD_DELETE_CQ, "delete cq"))
             clean = false;
-        if (!rtkit_crashed(core) && nvme_ctrl_shutdown(core))
+        /* hw again each time: ans_halt() may have reset the controller meanwhile */
+        if (core->hw >= ANS_HW_NVME_EN && !rtkit_crashed(core) && nvme_ctrl_shutdown(core))
             clean = false;
-        if (!rtkit_crashed(core) && nvme_ctrl_disable(core))
+        if (core->hw >= ANS_HW_NVME_EN && !rtkit_crashed(core) && nvme_ctrl_disable(core))
             clean = false;
     }
     if (core->hw >= ANS_HW_RTKIT && !rtkit_crashed(core)) {
@@ -1058,6 +1078,18 @@ void ans_stop(struct ans_core *core)
             core->state = ANS_STOPPING;
             break;
         case ANS_FAILED:
+            /*
+             * The conversation with the coprocessor failed while the controller was up
+             * (check_rtkit()), and nothing stopped it: brought down the normal way, the
+             * coprocessor put to sleep first, so that it can be started again (R47 E1d).
+             * While ANS_FAILED, ans_isr() throws the coprocessor's messages away; while
+             * stopping it keeps them for the answer to the sleep request.
+             */
+            if (core->hw > ANS_HW_MEMORY && !rtkit_crashed(core)) {
+                ans_log(core, "ans: bringing the failed controller down");
+                core->state = ANS_STOPPING;
+            }
+            break;
         case ANS_CRASHED:
             break;
     }
@@ -1068,8 +1100,9 @@ void ans_stop(struct ans_core *core)
 
 /*
  * Stops the controller's DMA now, without the coprocessor's help: CC.EN off, RUN off,
- * then the reset. For ScsiStopAdapter and HwResetBus (findings/0071 conclusions 26,
- * 28). Never waits, allocates or frees, so it may be called at any IRQL with the lock
+ * then the reset. For when nothing else is left: ScsiStopAdapter at DIRQL when the worker
+ * did not bring the controller down (findings/0071 conclusion 26), a crash of the
+ * coprocessor. Never waits, allocates or frees, so it may be called at any IRQL with the lock
  * held, also while another call is waiting. Commands in flight never complete; the
  * caller completes them. ans_stop() afterwards gives back the memory. The coprocessor did
  * not go to sleep, so the controller cannot be started again in this boot (R47).
@@ -1101,14 +1134,17 @@ void ans_halt(struct ans_core *core)
 }
 
 /*
- * When the coprocessor crashed or the conversation with it failed while the controller was
- * up: stops the controller on the spot.
+ * When the coprocessor crashed while the controller was up: stops the controller on the
+ * spot. When the conversation with it failed (a message lost, one that made no sense):
+ * takes no more commands, and leaves the controller as it is for ans_stop() to bring it
+ * down the normal way; stopped on the spot, it could not be started again (R47).
  */
 static void check_rtkit(struct ans_core *core)
 {
     if (core->state == ANS_READY && core->rtkit.phase == RTKIT_FAILED) {
-        ans_log(core, "ans: coprocessor protocol failed while running, stopping the controller");
-        ans_halt(core); /* leaves ANS_FAILED */
+        ans_log(core, "ans: coprocessor protocol failed while running: no more commands "
+                      "until the controller is stopped");
+        core->state = ANS_FAILED;
     } else if (rtkit_crashed(core) && core->hw > ANS_HW_MEMORY &&
                (core->state == ANS_READY || core->state == ANS_CRASHED)) {
         ans_log(core, "ans: coprocessor crashed, stopping the controller");
@@ -1239,7 +1275,7 @@ int ans_rw(struct ans_core *core, uint16_t tag, const struct ans_rw *rw)
     cmd.cdw10 = (uint32_t)rw->lba;
     cmd.cdw11 = (uint32_t)(rw->lba >> 32);
     cmd.cdw12 = rw->blocks - 1; /* #blocks, 0-based */
-    if (rw->write && rw->fua)
+    if (rw->fua)
         cmd.cdw12 |= (uint32_t)NVME_RW_FUA;
     return io_submit(core, tag, &cmd);
 }
@@ -1375,6 +1411,7 @@ int ans_admin(struct ans_core *core, const struct ans_nvme_cmd *cmd,
     if (r == ANS_OK) {
         cqe->status = core->nvme.admin_status;
         cqe->result = core->nvme.admin_result;
+        cqe->result1 = core->nvme.admin_result1;
     }
     check_rtkit(core);
     return r;
@@ -1385,10 +1422,14 @@ void ans_cancel_admin(struct ans_core *core)
     core->admin_cancels++;
 }
 
-uint32_t ans_completion_result(struct ans_core *core)
+void ans_completion_read(struct ans_core *core, int status, struct ans_completion *cqe)
 {
-    return ans_dma_read32(core, &core->nvme.q[ANS_NVME_IOQ].cqes,
-                          (size_t)core->nvme.cqe * NVME_CQE_SIZE + CQE_RESULT);
+    const struct ans_dma *q = &core->nvme.q[ANS_NVME_IOQ].cqes;
+    size_t at = (size_t)core->nvme.cqe * NVME_CQE_SIZE;
+
+    cqe->status = status;
+    cqe->result = ans_dma_read32(core, q, at + CQE_RESULT);
+    cqe->result1 = ans_dma_read32(core, q, at + CQE_RESULT1);
 }
 
 /*
@@ -1433,11 +1474,10 @@ bool ans_isr(struct ans_core *core, ans_done_fn *done, void *ctx)
  * ready: during ans_start() and ans_stop() the waiting thread handles them itself,
  * because answering may need memory.
  *
- * When the coprocessor crashed or the conversation with it failed, the controller is
- * stopped on the spot, as ans_halt() does: RUN cleared, then the reset; CC.EN off only
- * when the coprocessor did not crash, since after a crash nothing of the NVMe range is
- * touched. Commands in flight are not completed; the caller completes them when it sees
- * ANS_CRASHED or ANS_FAILED.
+ * When the coprocessor crashed, the controller is stopped on the spot, as ans_halt()
+ * does: RUN cleared, then the reset; nothing of the NVMe range is touched. Commands in
+ * flight are not completed; the caller completes them when it sees ANS_CRASHED. When the
+ * conversation failed, the core only takes no more commands (ANS_FAILED, check_rtkit()).
  */
 void ans_mbox_service(struct ans_core *core)
 {

@@ -59,7 +59,8 @@ struct ans_nvme {
     uint64_t inflight;       /* I/O tags handed to the controller and not completed */
     enum ans_admin_wait admin;
     int admin_status;
-    uint32_t admin_result;   /* dword 0 of the last admin completion */
+    uint32_t admin_result;   /* dwords 0 and 1 of the last admin completion */
+    uint32_t admin_result1;
     uint32_t cqe;            /* the I/O completion queue entry done is being called for */
 };
 

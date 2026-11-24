@@ -113,6 +113,7 @@ struct ans_info {
     uint8_t lpa;
     uint8_t fna;
     uint8_t npss;
+    uint8_t fwug;     /* firmware update granularity, 4 KiB units; 0xff: no restriction */
 };
 
 /* One namespace, as ans_start() identified it. */
@@ -122,6 +123,7 @@ struct ans_ns {
     bool usable;         /* the core can read and write it: 512 to 4096 bytes per block, no
                             metadata, no end-to-end protection */
     uint8_t nsfeat;
+    uint8_t lbaf;        /* the LBA format in use (FLBAS bits 0-3) */
     uint8_t dps;         /* protection type, bits 0-2 */
     uint8_t rescap;
     uint16_t metadata;   /* bytes of metadata per block */
@@ -162,7 +164,7 @@ struct ans_segment {
 /* A read or a write of one namespace. */
 struct ans_rw {
     bool write;
-    bool fua; /* write: on the medium before it completes; ignored for a read */
+    bool fua; /* force unit access: a write is on the medium, a read comes from it */
     uint32_t nsid;
     uint64_t lba; /* block number of the namespace */
     uint32_t blocks;
@@ -182,10 +184,11 @@ struct ans_range {
  */
 typedef void ans_done_fn(void *ctx, uint16_t tag, int status);
 
-/* How an admin command ended. */
+/* How a command ended. */
 struct ans_completion {
-    int status;      /* as for ans_done_fn */
-    uint32_t result; /* dword 0 of the completion */
+    int status;       /* as for ans_done_fn */
+    uint32_t result;  /* dword 0 of the completion */
+    uint32_t result1; /* dword 1 */
 };
 
 /* How far the hardware is up; the steps of ans_start() in order. */
@@ -241,10 +244,17 @@ struct ans_core {
  * ans_stop() and ans_halt() never call done for commands still in flight; the caller
  * completes those itself.
  *
- * After ans_mbox_service() or ans_admin() the caller looks at ans_get_state(): ANS_CRASHED
- * or ANS_FAILED means the core has stopped the controller on the spot (as ans_halt()
- * does) and no command in flight will complete; the caller completes them as failed.
- * After a crash the core never touches the NVMe registers again.
+ * After ans_mbox_service(), ans_admin() or a refused command the caller looks at
+ * ans_get_state():
+ *   ANS_CRASHED  the coprocessor crashed; the core has stopped the controller on the spot
+ *                (as ans_halt() does) and no command in flight will complete: the caller
+ *                completes them as failed. It cannot be started again in this boot. After
+ *                a crash the core never touches the NVMe registers again.
+ *   ANS_FAILED   the conversation with the coprocessor failed. The core takes no more
+ *                commands but leaves the controller running: commands in flight may still
+ *                complete, and their memory is still the controller's. The caller brings
+ *                it down with ans_stop() (the coprocessor goes to sleep first), completes
+ *                what is left in flight, and may start it again.
  *
  * ans_rw(), ans_flush(), ans_deallocate(), ans_command(): tag is 0..io_depth-1, not in
  * flight. On ANS_OK the command is with the controller and done is called for it once;
@@ -265,7 +275,7 @@ struct ans_core {
  * until the controller was brought down and up again. ans_cancel_admin() makes a waiting
  * ans_admin() give up (ANS_ERR_STATE).
  *
- * ans_completion_result(), only from inside done: dword 0 of that command's completion.
+ * ans_completion_read(), only from inside done: that command's completion.
  */
 int ans_probe(struct ans_core *core, struct ans_env *env);
 int ans_start(struct ans_core *core, struct ans_env *env, const struct ans_config *config);
@@ -283,7 +293,7 @@ int ans_admin(struct ans_core *core, const struct ans_nvme_cmd *cmd,
               const struct ans_segment *segs, uint32_t nsegs, uint32_t timeout_us,
               struct ans_completion *cqe);
 void ans_cancel_admin(struct ans_core *core);
-uint32_t ans_completion_result(struct ans_core *core);
+void ans_completion_read(struct ans_core *core, int status, struct ans_completion *cqe);
 bool ans_isr(struct ans_core *core, ans_done_fn *done, void *ctx);
 void ans_mbox_service(struct ans_core *core);
 

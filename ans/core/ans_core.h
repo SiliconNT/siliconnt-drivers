@@ -6,7 +6,7 @@
  * through ans_env.h, so the same code runs in the Windows miniport, the m1n1 test
  * guest, the model test on the host and the firmware. SiliconNT findings/0071
  * conclusions 16-24 say why it is built this way, findings/0090 conclusion 3 and
- * findings/0092 what version 2 of the interface adds.
+ * findings/0092 what versions 2 and 3 of the interface add.
  *
  * The core sends whatever NVMe command its caller wants; it checks only what the
  * hardware needs (tags, memory described by PRPs, block ranges), not which command it
@@ -41,7 +41,7 @@
 #include "sart.h"
 
 /* The interface only grows; environments check this when they need something new. */
-#define ANS_CORE_API_VERSION 2
+#define ANS_CORE_API_VERSION 3
 
 /*
  * Tags 0..61 at this interface. The controller sees them as 1..62: its two queues share

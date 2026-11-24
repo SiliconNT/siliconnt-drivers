@@ -96,14 +96,18 @@ struct fake {
     uint64_t ns_blocks[FAKE_MAX_NS];   /* sizes of namespaces 2.. (1 is nsze); 0 inactive */
     uint16_t ns_metadata[FAKE_MAX_NS]; /* metadata bytes per block of a namespace */
     uint8_t ns_dps[FAKE_MAX_NS];       /* protection type of a namespace */
+    uint16_t ns_nvmsetid[FAKE_MAX_NS]; /* identify namespace bytes 100-101 */
+    uint16_t ns_endgid[FAKE_MAX_NS];   /* identify namespace bytes 102-103 */
     uint32_t ns_status[FAKE_MAX_NS];   /* identify of this namespace fails with it */
     uint8_t vwc, frmw, lpa;            /* identify controller fields (R47) */
     uint16_t oacs, oncs;
     uint32_t sanicap;
+    uint32_t vs;             /* the version register, NVMe offset 8 */
     uint32_t silent_starts;  /* the next this many starts get no HELLO */
     bool hang_io;            /* no I/O command completes */
     bool nvme_dead;          /* CSTS.CFS: the controller does nothing, until RUN is cleared */
     uint32_t features[256];  /* Get Features answers this; Set Features sets it */
+    uint32_t feature_caps[256]; /* Get Features with SEL 3 (capabilities) answers this */
     bool needs_reset;        /* RUN was cleared without a reset since: no HELLO */
     bool silent;             /* the coprocessor never answers */
     bool bad_version;        /* HELLO offers versions the core does not speak */

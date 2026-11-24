@@ -643,7 +643,6 @@ static void temp_next(const struct ans_scsi_ctrl *ctrl, uint32_t n, uint32_t s, 
 static void endurance(const struct ans_ns *ns, uint8_t *buf, uint32_t len,
                       struct ans_proto_reply *reply)
 {
-    (void)ns;
     if (len < 0x24) {
         answer(reply, ANS_SRB_INVALID_REQUEST);
         return;
@@ -655,9 +654,9 @@ static void endurance(const struct ans_ns *ns, uint8_t *buf, uint32_t len,
         answer(reply, ANS_SRB_SUCCESS);
         return;
     }
-    /* endurance group 0: the Apple controllers report none (ENDGID of the namespace is 0) */
-    command(reply, P_ENDURANCE, OP_GET_LOG_PAGE, 0xffffffffu, 0x09 | (0x7fu << 16), 0, 512, 0,
-            false);
+    /* the namespace's endurance group as the log's LSI, as stornvme (0x14001b1c8) */
+    command(reply, P_ENDURANCE, OP_GET_LOG_PAGE, 0xffffffffu, 0x09 | (0x7fu << 16),
+            ns ? (uint32_t)ns->endgid << 16 : 0, 512, 0, false);
 }
 
 static void set_temperature(const struct ans_scsi_ctrl *ctrl, const uint8_t *buf, uint32_t len,
@@ -1097,9 +1096,10 @@ void ans_proto_done(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *ns, u
                 answer(reply, cqe ? mapped(cqe->status) : ANS_SRB_ERROR);
                 return;
             }
+            /* as stornvme (0x140020dc4): GroupId is the namespace's NVM set */
             wr32(buf + 0x24, 0x1d);
-            wr16(buf + 0x28, 0);
-            buf[0x30] = data[5];
+            wr32(buf + 0x28, ns ? ns->nvmsetid : 0);
+            wr32(buf + 0x30, data[5]);
             copy(buf + 0x34, data + 0x30, 16);
             copy(buf + 0x44, data + 0x40, 16);
             wr32(buf + IOC_LENGTH, 0x38);
@@ -1161,7 +1161,8 @@ void ans_proto_done(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *ns, u
                 return;
             }
             wr32(buf + PC_RETURN, PS_ERROR);
-            wr32(buf + PC_ERRORCODE, (uint32_t)cqe->status << 1); /* dword 3 bits 31:16 */
+            /* dword 3 bits 31:16, the phase tag in bit 0, as stornvme */
+            wr32(buf + PC_ERRORCODE, ((uint32_t)cqe->status << 1) | (cqe->phase & 1u));
             if (rd32(buf + PC_ERRLEN)) { /* the error information log, 64 bytes */
                 command(reply, P_COMMAND_ERRLOG, OP_GET_LOG_PAGE, 0xffffffffu,
                         0x01 | (0x0fu << 16), 0, 64, rd32(buf + PC_ERROFF), false);

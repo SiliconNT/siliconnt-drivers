@@ -101,6 +101,7 @@ struct ans_info {
     char firmware[9];
     uint32_t nn;      /* highest namespace number */
     uint32_t version; /* VER, 0 on the Apple controllers seen */
+    uint32_t vs;      /* the version register (VS, offset 8 of the NVMe registers) */
     uint32_t sanicap;
     uint16_t vid;
     uint16_t ssvid;
@@ -114,6 +115,8 @@ struct ans_info {
     uint8_t fna;
     uint8_t npss;
     uint8_t fwug;     /* firmware update granularity, 4 KiB units; 0xff: no restriction */
+    bool wc_saveable; /* the controller said the volatile write cache feature can be saved,
+                         asked as stornvme asks (ans_start()); false when not asked */
 };
 
 /* One namespace, as ans_start() identified it. */
@@ -130,6 +133,8 @@ struct ans_ns {
     uint16_t npwg, npwa; /* preferred write granularity and alignment, blocks - 1 */
     uint16_t npdg, npda; /* preferred deallocate granularity and alignment, blocks - 1 */
     uint16_t nows;       /* optimal write size, blocks - 1 */
+    uint16_t nvmsetid;   /* NVM set the namespace is in */
+    uint16_t endgid;     /* endurance group the namespace is in */
     uint8_t nguid[16];
     uint8_t eui64[8];
 };
@@ -189,6 +194,7 @@ struct ans_completion {
     int status;       /* as for ans_done_fn */
     uint32_t result;  /* dword 0 of the completion */
     uint32_t result1; /* dword 1 */
+    uint8_t phase;    /* the phase tag, dword 3 bit 16 */
 };
 
 /* How far the hardware is up; the steps of ans_start() in order. */

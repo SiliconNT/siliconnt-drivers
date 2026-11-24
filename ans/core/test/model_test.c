@@ -745,6 +745,7 @@ struct result_rec {
     struct ans_core *core;
     uint32_t result[64];
     int status[64];
+    uint8_t phase[64];
     uint32_t count;
 };
 
@@ -756,6 +757,7 @@ static void on_done_result(void *ctx, uint16_t tag, int status)
         ans_completion_read(rr->core, status, &cqe);
         rr->status[tag] = cqe.status;
         rr->result[tag] = cqe.result;
+        rr->phase[tag] = cqe.phase;
     }
     rr->count++;
 }
@@ -771,6 +773,7 @@ static void test_any_command(void)
     rr.core = &r->core;
 
     uint32_t before = r->f.ncmds;
+    uint32_t phases[2] = {0, 0};
     for (uint32_t op = 0; op < 256; op++) {
         memset(&cmd, 0, sizeof(cmd));
         cmd.opcode = (uint8_t)op;
@@ -778,6 +781,7 @@ static void test_any_command(void)
         cmd.cdw13 = 0x1234 + op;
         if (op == 0x00 || op == 0x01 || op == 0x02 || op == 0x09)
             continue; /* the fake carries those out: tested above */
+        uint32_t want = r->f.cq_phase[1];
         r->env.no_wait++;
         CHECK(ans_command(&r->core, 0, &cmd, NULL, 0) == ANS_OK);
         r->env.no_wait--;
@@ -786,8 +790,11 @@ static void test_any_command(void)
         r->env.no_wait++;
         ans_isr(&r->core, on_done_result, &rr);
         r->env.no_wait--;
+        CHECK(rr.phase[0] == want); /* the entry's phase tag, read with its result */
+        phases[want & 1]++;
     }
     CHECK(rr.count == 252);
+    CHECK(phases[0] > 0 && phases[1] > 0);
     CHECK(rr.status[0] == 0x1); /* the fake knows none of them: invalid opcode */
     CHECK(r->f.ncmds == before + 252);
     const struct fake_cmd_record *c = fake_last_cmd(&r->f, 1, 0xff);
@@ -861,6 +868,17 @@ static void test_admin_commands(void)
     CHECK(ans_admin(&r->core, &cmd, NULL, 0, 1000000, &cqe) == ANS_OK);
     CHECK(cqe.status == 0 && cqe.result == 1 && cqe.result1 == ~1u);
 
+    /* the phase tag of the entry, through a wrap of the queue (stornvme's ErrorCode bit 0) */
+    uint32_t phases[2] = {0, 0};
+    for (int i = 0; i < 70; i++) {
+        uint32_t want = r->f.cq_phase[0];
+        memset(&cqe, 0xff, sizeof(cqe));
+        CHECK(ans_admin(&r->core, &cmd, NULL, 0, 1000000, &cqe) == ANS_OK);
+        CHECK(cqe.phase == want);
+        phases[want & 1]++;
+    }
+    CHECK(phases[0] > 0 && phases[1] > 0);
+
     /* a command the controller does not know: its status, not a failure of the call */
     cmd.opcode = 0xc5;
     CHECK(ans_admin(&r->core, &cmd, NULL, 0, 1000000, &cqe) == ANS_OK && cqe.status == 0x1);
@@ -932,6 +950,8 @@ static void test_namespaces(void)
     r->f.ns_metadata[5] = 8;     /* metadata: not usable */
     r->f.ns_blocks[6] = 100;
     r->f.ns_status[6] = 0x0b;    /* identify fails */
+    r->f.ns_nvmsetid[2] = 0x0102;
+    r->f.ns_endgid[2] = 0x0304;
     CHECK(start(r) == ANS_OK);
 
     const struct ans_ns *ns1 = ans_get_ns(&r->core, 1), *ns2 = ans_get_ns(&r->core, 2),
@@ -940,6 +960,8 @@ static void test_namespaces(void)
     CHECK(ns2 && ns2->blocks == 0x300 && ns2->usable);
     CHECK(ns3 && ns3->blocks == 0x8000 && ns3->usable && ns3->nguid[0] == 0x33);
     CHECK(ns2->nguid[0] == 0);
+    CHECK(ns2->nvmsetid == 0x0102 && ns2->endgid == 0x0304);
+    CHECK(ns1->nvmsetid == 0 && ns1->endgid == 0 && ns3->nvmsetid == 0 && ns3->endgid == 0);
     CHECK(ans_get_ns(&r->core, 4) == NULL);
     const struct ans_ns *ns5 = ans_get_ns(&r->core, 5);
     CHECK(ns5 && !ns5->usable && ns5->metadata == 8);
@@ -1109,6 +1131,75 @@ static void check_failed_start(struct rig *r, int want, const char *log, uint32_
     CHECK(!r->f.wedged);
     CHECK(ans_get_state(&r->core) == ANS_FAILED);
     CHECK(ans_can_start(&r->core));
+}
+
+/*
+ * Whether the write cache setting can be saved: asked at every start, only as stornvme
+ * asks (NVMeControllerGetFeaturesSupportedCacheCapabilities), Get Features 06h with SEL 3.
+ */
+static void test_write_cache_saveable(void)
+{
+    struct rig *r = rig_new(3, false);
+    const struct ans_info *info = ans_get_info(&r->core);
+
+    /* the M4 (R47): ONCS 4, no Select field: not asked */
+    CHECK(start(r) == ANS_OK);
+    CHECK(count_cmds(&r->f, 0, 0x0a) == 0);
+    CHECK(!info->wc_saveable && info->vs == 0x00010400);
+    stop(r);
+
+    /* a Select field, version 1.4, saveable: asked once, no namespace, no data */
+    r->f.oncs = 4 | 0x10;
+    r->f.feature_caps[6] = 0x1;
+    CHECK(start(r) == ANS_OK);
+    CHECK(count_cmds(&r->f, 0, 0x0a) == 1);
+    const struct fake_cmd_record *c = fake_last_cmd(&r->f, 0, 0x0a);
+    CHECK(c && c->cdw10 == 0x306 && c->nsid == 0 && c->cdw11 == 0 && c->flags == 0);
+    CHECK(info->wc_saveable);
+    stop(r);
+
+    /* changeable and per namespace, not saveable */
+    r->f.feature_caps[6] = 0x6;
+    CHECK(start(r) == ANS_OK);
+    CHECK(!info->wc_saveable);
+    stop(r);
+
+    /* answered with an error: cannot be saved, and the start goes on */
+    r->f.feature_caps[6] = 0x1;
+    r->f.fail_admin_opcode = 0x0a;
+    CHECK(start(r) == ANS_OK);
+    CHECK(!info->wc_saveable);
+    CHECK(env_logged(&r->env, "write cache capabilities: status"));
+    stop(r);
+    r->f.fail_admin_opcode = -1;
+
+    /* stornvme's version test: major above 1, or a minor that is not 0 */
+    static const struct {
+        uint32_t vs;
+        uint8_t vwc;
+        uint32_t asked;
+    } v[] = {
+        {0x00010000, 1, 0}, {0x00010100, 1, 1}, {0x00010200, 1, 1}, {0x00020000, 1, 1},
+        {0x00000100, 1, 1}, {0x00000000, 1, 0}, {0x00010400, 0, 0},
+    };
+    for (unsigned i = 0; i < sizeof(v) / sizeof(v[0]); i++) {
+        uint32_t asked = count_cmds(&r->f, 0, 0x0a);
+        r->f.vs = v[i].vs;
+        r->f.vwc = v[i].vwc;
+        CHECK(start(r) == ANS_OK);
+        CHECK(count_cmds(&r->f, 0, 0x0a) - asked == v[i].asked);
+        CHECK(info->wc_saveable == (v[i].asked != 0));
+        stop(r);
+    }
+    rig_finish(r);
+
+    /* no answer: the start fails as for any other of its admin commands */
+    r = rig_new(3, false);
+    r->f.oncs = 4 | 0x10;
+    r->f.hang_admin_opcode = 0x0a;
+    check_failed_start(r, ANS_ERR_TIMEOUT,
+                       "timeout while waiting for write cache capabilities", 3);
+    rig_finish(r);
 }
 
 static void test_coprocessor_silent(void)
@@ -1728,6 +1819,7 @@ static const struct test tests[] = {
     {"admin_commands", test_admin_commands},
     {"admin_cancelled", test_admin_cancelled},
     {"namespaces", test_namespaces},
+    {"write_cache_saveable", test_write_cache_saveable},
     {"start_retried", test_start_retried},
     {"recover_read_hangs", test_recover_read_hangs},
     {"recover_controller_dead", test_recover_controller_dead},

@@ -22,6 +22,8 @@
 
 #define NVME_QUEUE_SIZE 64
 
+#define NVME_VS 0x08
+
 #define NVME_CC            0x14
 #define NVME_CC_SHN        GENMASK(15, 14)
 #define NVME_CC_SHN_NORMAL 1
@@ -68,6 +70,12 @@
 
 #define NVME_ID_CNS_NS   0x00
 #define NVME_ID_CNS_CTRL 0x01
+
+#define NVME_ADMIN_CMD_GET_FEATURES 0x0a
+#define NVME_FEAT_VWC               0x06
+#define NVME_FEAT_SEL_SUPPORTED     (3u << 8) /* SEL: the supported capabilities */
+#define NVME_FEAT_CAP_SAVEABLE      BIT(0)
+#define NVME_ONCS_SAVE_SELECT       BIT(4)    /* Save field and Select field supported */
 
 #define NVME_CMD_FLUSH 0x00
 #define NVME_CMD_WRITE 0x01
@@ -262,6 +270,11 @@ static void admin_completed(struct ans_core *core, uint32_t entry, uint32_t slot
                                         (size_t)entry * NVME_CQE_SIZE + CQE_RESULT);
     nvme->admin_result1 = ans_dma_read32(core, &nvme->q[ANS_NVME_ADMINQ].cqes,
                                          (size_t)entry * NVME_CQE_SIZE + CQE_RESULT1);
+    nvme->admin_phase = (uint8_t)((ans_dma_read32(core, &nvme->q[ANS_NVME_ADMINQ].cqes,
+                                                  (size_t)entry * NVME_CQE_SIZE +
+                                                      CQE_TAG_STATUS) >>
+                                   16) &
+                                  1);
     nvme->admin = ANS_ADMIN_DONE;
 }
 
@@ -589,6 +602,8 @@ static int identify_controller(struct ans_core *core)
 
     if (r)
         return r;
+    /* stornvme keeps the register's value (NVMeHwFindAdapter); Linux reads it too */
+    info->vs = ans_read32(core, ANS_RGN_NVME, NVME_VS);
     info->vid = identify16(core, 0);
     info->ssvid = identify16(core, 2);
     identify_string(core, 4, 20, info->serial);
@@ -617,6 +632,7 @@ static int identify_controller(struct ans_core *core)
             info->mdts_bytes, info->vwc, info->oncs, info->oacs);
     ans_log(core, "nvme: LPA 0x%x, FRMW 0x%x, SANICAP 0x%x, FNA 0x%x, NPSS %u", info->lpa,
             info->frmw, info->sanicap, info->fna, info->npss);
+    ans_log(core, "nvme: VS 0x%x, VER 0x%x", info->vs, info->version);
     return ANS_OK;
 }
 
@@ -652,6 +668,8 @@ static int identify_namespace(struct ans_core *core, uint32_t nsid)
     ns->npdg = identify16(core, 68);
     ns->npda = identify16(core, 70);
     ns->nows = identify16(core, 72);
+    ns->nvmsetid = identify16(core, 100);
+    ns->endgid = identify16(core, 102);
     for (size_t i = 0; i < sizeof(ns->nguid); i++)
         ns->nguid[i] = ans_dma_read8(core, page, 104 + i);
     for (size_t i = 0; i < sizeof(ns->eui64); i++)
@@ -699,6 +717,38 @@ static int nvme_identify(struct ans_core *core)
     return ANS_OK;
 }
 
+/*
+ * Whether the volatile write cache feature can be saved, asked as stornvme asks
+ * (NVMeControllerGetFeaturesSupportedCacheCapabilities): only with a volatile write cache,
+ * a version register above 1.0 and ONCS saying Get Features takes a Select field; Get
+ * Features 06h with SEL 3, no namespace, no data. Answered with an error, it cannot.
+ */
+static int nvme_wc_saveable(struct ans_core *core)
+{
+    struct ans_info *info = &core->info;
+    struct ans_nvme_cmd cmd;
+    uint32_t major = info->vs >> 16;
+    uint32_t minor = (info->vs >> 8) & 0xff;
+    int r;
+
+    info->wc_saveable = false;
+    if (!(info->vwc & 1) || (major <= 1 && minor == 0) || !(info->oncs & NVME_ONCS_SAVE_SELECT))
+        return ANS_OK;
+    nvme_cmd_zero(&cmd);
+    cmd.opcode = NVME_ADMIN_CMD_GET_FEATURES;
+    cmd.cdw10 = NVME_FEAT_VWC | NVME_FEAT_SEL_SUPPORTED;
+    r = nvme_run_admin(core, &cmd, NVME_TIMEOUT, "write cache capabilities", false);
+    if (r)
+        return r;
+    if (core->nvme.admin_status)
+        ans_log(core, "nvme: write cache capabilities: status 0x%x",
+                (unsigned)core->nvme.admin_status);
+    else
+        info->wc_saveable = (core->nvme.admin_result & NVME_FEAT_CAP_SAVEABLE) != 0;
+    ans_log(core, "nvme: write cache setting %s be saved", info->wc_saveable ? "can" : "cannot");
+    return ANS_OK;
+}
+
 /* ----------------------------------------------------------------------------- */
 /* Bringing the controller up and down                                             */
 
@@ -736,6 +786,7 @@ static void reset_state(struct ans_core *core)
     info->mdts_bytes = 0;
     info->serial[0] = info->model[0] = info->firmware[0] = '\0';
     info->nn = 0;
+    info->wc_saveable = false;
     for (uint32_t i = 0; i < ANS_MAX_NAMESPACES; i++) {
         core->ns[i].blocks = 0;
         core->ns[i].usable = false;
@@ -816,6 +867,9 @@ static int start_steps(struct ans_core *core)
         return r;
 
     r = nvme_identify(core);
+    if (r)
+        return r;
+    r = nvme_wc_saveable(core);
     if (r)
         return r;
 
@@ -1399,6 +1453,7 @@ int ans_admin(struct ans_core *core, const struct ans_nvme_cmd *cmd,
         cqe->status = core->nvme.admin_status;
         cqe->result = core->nvme.admin_result;
         cqe->result1 = core->nvme.admin_result1;
+        cqe->phase = core->nvme.admin_phase;
     }
     check_rtkit(core);
     return r;
@@ -1417,6 +1472,7 @@ void ans_completion_read(struct ans_core *core, int status, struct ans_completio
     cqe->status = status;
     cqe->result = ans_dma_read32(core, q, at + CQE_RESULT);
     cqe->result1 = ans_dma_read32(core, q, at + CQE_RESULT1);
+    cqe->phase = (uint8_t)((ans_dma_read32(core, q, at + CQE_TAG_STATUS) >> 16) & 1);
 }
 
 /*

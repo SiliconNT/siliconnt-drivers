@@ -163,6 +163,7 @@ static struct ans_completion done_with(int status, uint32_t dw0, uint32_t dw1)
     c.status = status;
     c.result = dw0;
     c.result1 = dw1;
+    c.phase = 0;
     return c;
 }
 
@@ -1528,6 +1529,11 @@ static void test_scsi_mode_select(void)
     c = done_with(0, 0, 0);
     lun_done(0, cdb, 6, b, len, &c, NULL, &r);
     CHECK(good_nolen(&r));
+    /* SV (CDW10 bit 31) as stornvme sets it: when the controller said it can be saved */
+    g_info.wc_saveable = true;
+    lun(0, cdb, 6, D_OUT, b, len, &r);
+    CHECK(admin_is(&r, 0x09, 0, 0x80000006u, 1, 0, false));
+    g_info.wc_saveable = false;
     b[6] = 0xfb;
     lun(0, cdb, 6, D_OUT, b, len, &r);
     CHECK(admin_is(&r, 0x09, 0, 0x06, 0, 0, false));
@@ -3337,9 +3343,20 @@ static void test_proto_endurance(void)
     d = pattern(512, 0);
     d[5] = 7;
     proto_done(0, false, b, 0x54, &c, d, &r);
-    CHECK(answered(&r, ANS_SRB_SUCCESS) && get32(b + 0x24) == 0x1d && get16(b + 0x28) == 0 &&
-          b[0x30] == 7 && memcmp(b + 0x34, d + 0x30, 16) == 0 &&
+    CHECK(answered(&r, ANS_SRB_SUCCESS) && get32(b + 0x24) == 0x1d && get32(b + 0x28) == 0 &&
+          get32(b + 0x30) == 7 && memcmp(b + 0x34, d + 0x30, 16) == 0 &&
           memcmp(b + 0x44, d + 0x40, 16) == 0 && get32(b + 0x18) == 0x38);
+    /* a namespace in endurance group 0x0304 and NVM set 0x0102 (stornvme 0x14001b208,
+       0x140020dc4); bytes 0x31-0x33 and 0x2a-0x2b written too */
+    g_ns[1].endgid = 0x0304;
+    g_ns[1].nvmsetid = 0x0102;
+    memset(b + 0x24, 0xee, 0x30);
+    proto_lun(1, b, 0x54, &r);
+    CHECK(command_is(&r, 0x02, 0xffffffffu, 0x007f0009u, 0x03040000u, 512, 0, false));
+    proto_done(1, false, b, 0x54, &c, d, &r);
+    CHECK(answered(&r, ANS_SRB_SUCCESS) && get32(b + 0x28) == 0x0102 && get32(b + 0x30) == 7);
+    g_ns[1].endgid = 0;
+    g_ns[1].nvmsetid = 0;
     proto_lun(0, b, 0x54, &r);
     proto_done(0, false, b, 0x54, NULL, NULL, &r);
     CHECK(answered(&r, ANS_SRB_ERROR));
@@ -3983,7 +4000,7 @@ static void test_proto_command(void)
     CHECK(pc_status(&r, b, 1));
     free(b);
 
-    /* an NVMe error: ReturnStatus 2, ErrorCode DW3[31:16], SUCCESS */
+    /* an NVMe error: ReturnStatus 2, ErrorCode DW3[31:16] with the phase tag, SUCCESS */
     b = pc_buf(0x200, 0x02, 2, &len);
     pc_parts(b, 0, 0, 0, 0, 0x200, PC_DATA);
     pc_run(&g_ns[0], 1, b, len, &r);
@@ -3991,7 +4008,12 @@ static void test_proto_command(void)
     d = pattern(0x200, 37);
     pc_done(b, len, &c, d, &r);
     CHECK(pc_status(&r, b, 2) && get32(b + 0x40) == 7 && get32(b + 0x44) == 9 &&
-          get32(b + 0x14) >> 1 == 0x281);
+          get32(b + 0x14) == 0x502);
+    pc_run(&g_ns[0], 1, b, len, &r);
+    c.phase = 1;
+    pc_done(b, len, &c, d, &r);
+    CHECK(pc_status(&r, b, 2) && get32(b + 0x14) == 0x503);
+    c.phase = 0;
     free(b);
     /* ... and the error information log when there is room for it */
     b = pc_buf(0x240, 0x02, 2, &len);

@@ -61,6 +61,7 @@ struct ans_nvme {
     int admin_status;
     uint32_t admin_result;   /* dwords 0 and 1 of the last admin completion */
     uint32_t admin_result1;
+    uint8_t admin_phase;
     uint32_t cqe;            /* the I/O completion queue entry done is being called for */
 };
 

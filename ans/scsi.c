@@ -53,6 +53,7 @@
 
 #define LOG_HEALTH   0x02
 #define FEAT_VWC     0x06
+#define FEAT_SAVE    0x80000000u /* Set Features CDW10 bit 31, SV */
 #define HEALTH_BYTES 512
 
 /* The steps of the commands that need the admin queue (struct ans_scsi_admin.step). */
@@ -748,8 +749,9 @@ static void mode_select(const struct ans_scsi_ctrl *ctrl, const uint8_t *cdb, ui
         refuse(reply, ANS_SRB_INVALID_REQUEST, ASC_INVALID_FIELD_CDB);
         return;
     }
-    admin(reply, STEP_MODE_SELECT, NVME_ADMIN_SET_FEATURES, 0, FEAT_VWC,
-          (buf[at + 2] >> 2) & 1, 0);
+    /* SV as stornvme sets it: when the controller said the feature can be saved */
+    admin(reply, STEP_MODE_SELECT, NVME_ADMIN_SET_FEATURES, 0,
+          FEAT_VWC | (ctrl->info->wc_saveable ? FEAT_SAVE : 0), (buf[at + 2] >> 2) & 1, 0);
 }
 
 /* ------------------------------------------------------------------------------- */

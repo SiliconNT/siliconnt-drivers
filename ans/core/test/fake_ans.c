@@ -25,6 +25,7 @@
 #define F_EMPTY       (1u << 17)
 
 /* NVMe */
+#define F_VS              0x08
 #define F_CC              0x14
 #define F_CSTS            0x1c
 #define F_AQA             0x24
@@ -309,6 +310,7 @@ void fake_init(struct fake *f, uint32_t sart_version)
     f->oacs = 4;
     f->frmw = 2;
     f->sanicap = 4;
+    f->vs = 0x00010400; /* not known for the M4; nothing depends on it while ONCS is 4 */
     f->hang_admin_opcode = -1;
     f->fail_admin_opcode = -1;
     f->a2i_capacity = 8;
@@ -765,6 +767,10 @@ static void fill_id_ns(struct fake *f, uint8_t *p, uint32_t off, uint32_t len, v
     page[25] = 0; /* one LBA format */
     page[26] = 0; /* using format 0 */
     page[29] = nsid < FAKE_MAX_NS ? f->ns_dps[nsid] : 0;
+    if (nsid < FAKE_MAX_NS) {
+        memcpy(page + 100, &f->ns_nvmsetid[nsid], 2);
+        memcpy(page + 102, &f->ns_endgid[nsid], 2);
+    }
     uint32_t lbaf = (f->lbads << 16) | (nsid < FAKE_MAX_NS ? f->ns_metadata[nsid] : 0);
     memcpy(page + 128, &lbaf, 4);
     if (nsid == 3)
@@ -932,8 +938,9 @@ static void execute(struct fake *f, int q, uint32_t tag)
                 f->features[cdw10 & 0xff] = cdw11;
                 result = cdw11;
                 break;
-            case 0x0a: /* get features */
-                result = f->features[cdw10 & 0xff];
+            case 0x0a: /* get features; SEL 3: what can be done with the feature */
+                result = ((cdw10 >> 8) & 7) == 3 ? f->feature_caps[cdw10 & 0xff]
+                                                 : f->features[cdw10 & 0xff];
                 break;
             default:
                 status = 0x1; /* invalid command opcode */
@@ -1248,6 +1255,8 @@ static uint64_t nvme_read(struct fake *f, uint32_t off)
                                                                                      : 0;
     if (off == F_TCB_STAT)
         return f->tcb_stat;
+    if (off == F_VS)
+        return f->vs;
     if (wide)
         return hi ? (*wide >> 32) : (uint32_t)*wide;
     if (r)

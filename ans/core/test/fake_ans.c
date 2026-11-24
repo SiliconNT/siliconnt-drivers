@@ -850,10 +850,11 @@ static void execute(struct fake *f, int q, uint32_t tag)
         rec->cdw11 = cdw11;
         rec->cdw12 = cdw12;
         rec->cdw13 = c[13];
+        rec->flags = flags;
         rec->status = 0;
     }
     if (flags) {
-        fake_violation(f, "command with flags %02x (fused or SGL)", flags);
+        /* fused or SGL: the fake does neither; invalid field, as a controller may answer */
         fake_post_cqe(f, q, tag, 0x2);
         return;
     }

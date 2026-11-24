@@ -42,6 +42,7 @@ struct ans_proto_reply {
     bool io_queue;           /* on the I/O queue, not the admin queue */
     bool reset_controller;   /* bring the controller down and up before completing */
     uint32_t total, done;    /* a log read in pieces: bytes in all, bytes read so far */
+    uint64_t offset;         /* and the offset in the log of the piece being read */
 };
 
 /*

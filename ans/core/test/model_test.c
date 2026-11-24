@@ -772,25 +772,24 @@ static void test_any_command(void)
     const struct fake_cmd_record *c = fake_last_cmd(&r->f, 1, 0xff);
     CHECK(c && c->cdw13 == 0x1234 + 0xff && c->nsid == 1 && c->slot == 1);
 
-    /* half of a fused pair is not sent; an SGL request is sent with PRPs (the fake
-       counts any flags it gets as a violation) */
-    memset(&cmd, 0, sizeof(cmd));
-    cmd.opcode = 0x05;
-    cmd.flags = 0x01;
-    before = r->f.ncmds;
-    CHECK(ans_command(&r->core, 0, &cmd, NULL, 0) == ANS_ERR_INVALID);
-    CHECK(r->f.ncmds == before);
-    CHECK(env_logged(&r->env, "fused command 0x05 not sent"));
-    cmd.flags = 0x40;
-    r->env.no_wait++;
-    CHECK(ans_command(&r->core, 0, &cmd, NULL, 0) == ANS_OK);
-    r->env.no_wait--;
-    fake_advance(&r->f, 10);
-    fake_tick(&r->f);
-    r->env.no_wait++;
-    ans_isr(&r->core, on_done_result, &rr);
-    r->env.no_wait--;
-    CHECK(r->f.ncmds == before + 1);
+    /* FUSE and PSDT go to the controller as the caller wrote them (stornvme passes FUSE) */
+    for (uint8_t fl = 0x01; fl; fl = fl == 0x01 ? 0x40 : 0) {
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.opcode = 0x05;
+        cmd.flags = fl;
+        before = r->f.ncmds;
+        r->env.no_wait++;
+        CHECK(ans_command(&r->core, 0, &cmd, NULL, 0) == ANS_OK);
+        r->env.no_wait--;
+        fake_advance(&r->f, 10);
+        fake_tick(&r->f);
+        r->env.no_wait++;
+        ans_isr(&r->core, on_done_result, &rr);
+        r->env.no_wait--;
+        CHECK(r->f.ncmds == before + 1);
+        c = fake_last_cmd(&r->f, 1, 0x05);
+        CHECK(c && c->flags == fl);
+    }
 
     /* with memory: the PRPs, and the MDTS */
     struct buf b = buf_new(r, 2 * 1024 * KIB);

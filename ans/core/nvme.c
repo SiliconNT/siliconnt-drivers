@@ -85,10 +85,6 @@
  */
 #define NVME_ADMIN_CMD_APPLE_SART 0xd8
 
-/* Command dword 0, byte 1: FUSE (bits 0-1) and PSDT (bits 6-7, PRPs or SGLs). */
-#define NVME_CMD_FUSE 0x03u
-#define NVME_CMD_PSDT 0xc0u
-
 #define NVMMU_TCB_DMA_FROM_DEVICE BIT(0)
 #define NVMMU_TCB_DMA_TO_DEVICE   BIT(1)
 
@@ -200,16 +196,6 @@ int ans_nvme_submit(struct ans_core *core, enum ans_nvme_queue queue, uint32_t s
         ans_log(core, "nvme: admin command 0xd8 needs its buffer in the SART, not sent");
         return ANS_ERR_DENIED;
     }
-    /*
-     * A fused command is half of a pair that must sit next to each other in the queue;
-     * commands go in one at a time here, from many callers, so a half would pair with
-     * whatever comes next. The data is always described with PRPs (PSDT 0).
-     */
-    if (cmd->flags & NVME_CMD_FUSE) {
-        ans_log(core, "nvme: fused command 0x%02x not sent", cmd->opcode);
-        return ANS_ERR_INVALID;
-    }
-
     struct ans_nvme_queue_mem *q = &core->nvme.q[queue];
     size_t c = (size_t)slot * NVME_CMD_SIZE;
     size_t t = (size_t)slot * NVMMU_TCB_SIZE;
@@ -220,8 +206,7 @@ int ans_nvme_submit(struct ans_core *core, enum ans_nvme_queue queue, uint32_t s
      * the memory came.
      */
     ans_dma_write64(core, &q->cmds, c + CMD_DW0,
-                    cmd->opcode | ((uint64_t)(cmd->flags & ~NVME_CMD_PSDT) << 8) |
-                        ((uint64_t)slot << 16) |
+                    cmd->opcode | ((uint64_t)cmd->flags << 8) | ((uint64_t)slot << 16) |
                         ((uint64_t)cmd->nsid << 32));
     ans_dma_write64(core, &q->cmds, c + CMD_PRP1, cmd->prp1);
     ans_dma_write64(core, &q->cmds, c + CMD_PRP2, cmd->prp2);

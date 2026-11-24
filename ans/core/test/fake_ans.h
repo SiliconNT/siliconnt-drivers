@@ -64,6 +64,7 @@ struct fake_cmd_record {
     int queue; /* 0 admin, 1 I/O */
     uint32_t slot;
     uint8_t opcode;
+    uint8_t flags;   /* FUSE, PSDT */
     uint32_t nsid;
     uint32_t cdw10, cdw11, cdw12, cdw13;
     uint32_t status; /* what the fake answered */

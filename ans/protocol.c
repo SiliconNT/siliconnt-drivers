@@ -334,9 +334,8 @@ static void query_log(const struct ans_scsi_ctrl *ctrl, uint32_t lun_nsid, bool 
         }
         command(reply, P_DATA | P_LOG | P_EX, OP_GET_LOG_PAGE, nsid, req,
                 rd32(buf + PS_SUBVALUE), 0, at, false);
-        reply->cmd.cmd.cdw12 = rd32(buf + PS_SUBVALUE2);
-        reply->cmd.cmd.cdw13 = rd32(buf + PS_SUBVALUE3);
         reply->cmd.cmd.cdw14 = sub4;
+        reply->offset = rd32(buf + PS_SUBVALUE2) | ((uint64_t)rd32(buf + PS_SUBVALUE3) << 32);
         log_start(ctrl, 4 * (numd + 1), reply);
         return;
     }
@@ -361,11 +360,7 @@ static void query_log(const struct ans_scsi_ctrl *ctrl, uint32_t lun_nsid, bool 
         answer(reply, ANS_SRB_INVALID_REQUEST);
         return;
     }
-    /*
-     * Less than one dword: stornvme would ask for NUMD FFFFh (a count of 0 dwords, minus
-     * one) into its one page; refused here (findings/0092).
-     */
-    if (dlen == 0 || dlen < size || size < 4) {
+    if (dlen == 0 || dlen < size) {
         answer(reply, ANS_SRB_BAD_SRB_BLOCK_LENGTH);
         return;
     }
@@ -379,50 +374,50 @@ static void query_log(const struct ans_scsi_ctrl *ctrl, uint32_t lun_nsid, bool 
     /* 00h, 05h, 12h stornvme copies from what it read at start: it leaves DataLength alone */
     command(reply,
             P_DATA | P_LOG | ((lid == 0x00 || lid == 0x05 || lid == 0x12) ? P_KEEPLEN : 0),
-            OP_GET_LOG_PAGE, nsid, lid | ((sub4 & 1) << 15) | (((sub4 >> 1) & 0xf) << 8), 0, 0,
-            at, false);
-    if (info->lpa & 0x04) { /* extended data: offset and the log specific identifier */
-        uint64_t offset = (rd32(buf + PS_SUBVALUE) | ((uint64_t)rd32(buf + PS_SUBVALUE2) << 32)) &
-                          ~3ull;
-        reply->cmd.cmd.cdw11 = rd32(buf + PS_SUBVALUE3) << 16;
-        reply->cmd.cmd.cdw12 = (uint32_t)offset;
-        reply->cmd.cmd.cdw13 = (uint32_t)(offset >> 32);
-    }
-    log_start(ctrl, size & ~3u, reply);
+            OP_GET_LOG_PAGE, nsid, lid | ((sub4 & 1) << 15) | (((sub4 >> 1) & 0xf) << 8),
+            rd32(buf + PS_SUBVALUE3) << 16 /* LSI, whatever LPA says (stornvme 0x7ef0) */, 0, at,
+            false);
+    reply->offset = rd32(buf + PS_SUBVALUE) | ((uint64_t)rd32(buf + PS_SUBVALUE2) << 32);
+    log_start(ctrl, size, reply);
 }
 
 /*
- * The next piece of a log read: as much as one command takes of what is left of
- * reply->total, the reply->done bytes read so far lying before reply->cmd.buf_offset.
- * Sets the count (NUMDL; NUMDU in CDW11's low half) and, after the first piece, moves the
- * offset (CDW12, CDW13) and the place in the request on by the piece before.
+ * The next piece of a log read, as stornvme builds it (0x7ef0, and its completion
+ * 0x20e60): as much as one command takes of what is left of reply->total, the reply->done
+ * bytes read so far lying before reply->cmd.buf_offset; after the first piece the offset
+ * and the place in the request move on by the piece before. The count is the piece's
+ * dwords minus one, so 1 to 3 bytes give all ones. An "Ex" request, and a controller that
+ * takes an offset (LPA bit 2), get NUMDL, NUMDU and the offset; another gets the count
+ * in CDW10 bits 27:16 only and no offset, so it sends the log's first part each time
+ * (user's decision to do as stornvme does, findings/0092).
  */
 static void log_chunk(const struct ans_scsi_ctrl *ctrl, struct ans_proto_reply *reply)
 {
     struct ans_nvme_cmd *c = &reply->cmd.cmd;
-    uint32_t n = min32(reply->total - reply->done, max_xfer(ctrl)) & ~3u;
+    bool ex = (reply->cmd.step & P_EX) != 0;
+    uint32_t n = min32(reply->total - reply->done, max_xfer(ctrl));
+    uint64_t numd = (uint64_t)(n / 4) - 1u;
 
     if (reply->done) {
-        uint64_t offset = (((uint64_t)c->cdw13 << 32) | c->cdw12) + reply->cmd.bytes;
+        reply->offset += reply->cmd.bytes;
         reply->cmd.buf_offset += reply->cmd.bytes;
-        c->cdw12 = (uint32_t)offset;
-        c->cdw13 = (uint32_t)(offset >> 32);
     }
     reply->cmd.bytes = n;
-    c->cdw10 = (c->cdw10 & 0xffffu) | (((n / 4 - 1) & 0xffffu) << 16);
-    c->cdw11 = (c->cdw11 & 0xffff0000u) | ((n / 4 - 1) >> 16);
+    if (ex || (ctrl->info->lpa & 0x04)) {
+        c->cdw10 = (c->cdw10 & 0xffffu) | (((uint32_t)numd & 0xffffu) << 16);
+        c->cdw11 = (c->cdw11 & 0xffff0000u) | ((uint32_t)(numd >> 16) & 0xffffu);
+        c->cdw12 = (uint32_t)reply->offset & (ex ? 0xffffffffu : 0xfffffffcu);
+        c->cdw13 = (uint32_t)(reply->offset >> 32);
+    } else {
+        c->cdw10 = (c->cdw10 & 0xf000ffffu) | (((uint32_t)numd & 0xfffu) << 16);
+    }
 }
 
-/*
- * A log read of total bytes (a multiple of 4), in pieces when it is longer than one
- * command takes: stornvme reads a longer log the same way (0x21a58). Only a controller
- * that takes an offset (LPA bit 2) is asked for more than one piece; another would send
- * the same first part again, so it is asked for the first piece only (findings/0092).
- */
+/* A log read of total bytes from reply->offset, in pieces when one command does not take it. */
 static void log_start(const struct ans_scsi_ctrl *ctrl, uint32_t total,
                       struct ans_proto_reply *reply)
 {
-    reply->total = (ctrl->info->lpa & 0x04) ? total : min32(total, max_xfer(ctrl)) & ~3u;
+    reply->total = total;
     reply->done = 0;
     log_chunk(ctrl, reply);
 }

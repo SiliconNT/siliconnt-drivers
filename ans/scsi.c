@@ -819,7 +819,8 @@ static void write_buffer(const struct ans_scsi_ctrl *ctrl, const uint8_t *cdb, u
         uint32_t offset = be24(cdb + 3), length = be24(cdb + 6);
         uint32_t gran = fw_granularity(info);
 
-        if ((offset & 3) || (length & 3) || length == 0 || length > buf_len) {
+        /* length 0 is sent as stornvme sends it: NUMD FFFFFFFFh (user's decision) */
+        if ((offset & 3) || (length & 3) || length > buf_len) {
             refuse(reply, ANS_SRB_INVALID_REQUEST, ASC_INVALID_FIELD_CDB);
             return;
         }
@@ -933,17 +934,19 @@ static void security(const struct ans_scsi_ctrl *ctrl, const uint8_t *cdb, uint3
 /* ------------------------------------------------------------------------------- */
 /* READ, WRITE (0x97a0), UNMAP (0xaee0)                                              */
 
-static void read_write(const struct ans_ns *ns, const uint8_t *cdb, uint32_t cdb_len,
-                       uint32_t srb_flags, uint32_t buf_len, struct ans_scsi_reply *reply)
+/*
+ * stornvme's checks (0x97a0), no others: the CDB's length, its TRANSFER LENGTH and whether
+ * the SRB's direction is the opcode's are not looked at (user's decision, findings/0092).
+ */
+static void read_write(const struct ans_ns *ns, const uint8_t *cdb, uint32_t srb_flags,
+                       uint32_t buf_len, struct ans_scsi_reply *reply)
 {
     bool write = cdb[0] == OP_WRITE10 || cdb[0] == OP_WRITE16;
     bool sixteen = cdb[0] == OP_READ16 || cdb[0] == OP_WRITE16;
-    uint32_t dir = srb_flags & (ANS_SRB_FLAGS_DATA_IN | ANS_SRB_FLAGS_DATA_OUT);
 
-    if (cdb_len < (sixteen ? 16u : 10u) || ns->block_size == 0 || ns->blocks == 0 ||
-        buf_len == 0 || (buf_len & (ns->block_size - 1)) ||
-        /* the device writes into memory locked for that only, and the other way round */
-        dir != (write ? ANS_SRB_FLAGS_DATA_OUT : ANS_SRB_FLAGS_DATA_IN)) {
+    if (ns->block_size == 0 || ns->blocks == 0 ||
+        !(srb_flags & (ANS_SRB_FLAGS_DATA_IN | ANS_SRB_FLAGS_DATA_OUT)) || buf_len == 0 ||
+        (buf_len & (ns->block_size - 1))) {
         refuse(reply, ANS_SRB_INVALID_REQUEST, ASC_INVALID_FIELD_CDB);
         return;
     }
@@ -952,7 +955,11 @@ static void read_write(const struct ans_ns *ns, const uint8_t *cdb, uint32_t cdb
     reply->blocks = buf_len / ns->block_size;
     reply->fua = (cdb[1] & 0x08) != 0;
     if (!ns_valid(ns) || reply->lba >= ns->blocks || reply->blocks > ns->blocks - reply->lba) {
-        /* what the controller would answer (status 80h) */
+        /*
+         * What the controller answers to it (status 80h, which stornvme maps to this), but
+         * not sent: that Apple's controller itself refuses blocks past the namespace's end
+         * is not verified, and the next namespaces hold Apple's data (findings/0092).
+         */
         ans_scsi_fail(reply, ANS_SRB_ERROR, ANS_SENSE_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE, 0);
         return;
     }
@@ -1080,7 +1087,7 @@ void ans_scsi_execute(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *ns,
         case OP_READ16:
         case OP_WRITE10:
         case OP_WRITE16:
-            read_write(ns, cdb, cdb_len, srb_flags, buf_len, reply);
+            read_write(ns, cdb, srb_flags, buf_len, reply);
             return;
         case OP_SYNCHRONIZE_CACHE10:
             if (vwc(ctrl))

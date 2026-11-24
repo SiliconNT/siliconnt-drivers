@@ -1064,10 +1064,10 @@ static void test_scsi_read_write(void)
     n = rw_cdb(cdb, 0x88, 0x100000010ull, 1, false);
     lun(0, cdb, n, D_IN, NULL, 4096, &r);
     CHECK(failed(&r, ANS_SRB_ERROR, 5, 0x21, 0));
-    /* a 16-byte opcode in a 10-byte CDB */
+    /* a 16-byte opcode in a 10-byte CDB: stornvme does not look at the CDB's length */
     rw_cdb(cdb, 0x88, 1, 1, false);
     lun(0, cdb, 10, D_IN, NULL, 4096, &r);
-    CHECK(refused(&r, ANS_SRB_INVALID_REQUEST, 0x24));
+    CHECK(is_rw(&r, ANS_SCSI_READ, 1, 1, false));
     /* 512-byte blocks */
     g_ns[2].block_size = 512;
     n = rw_cdb(cdb, 0x28, 7, 1, false);
@@ -1085,23 +1085,20 @@ static void test_scsi_read_write(void)
         CHECK(refused(&r, ANS_SRB_INVALID_REQUEST, 0x20));
     }
 
-    /* stornvme checks only that a direction is given (SrbFlags & C0h), not which */
+    /*
+     * stornvme checks only that a direction is given (SrbFlags & C0h), not which (0x97a0);
+     * the user decided the driver does the same (findings/0092)
+     */
     n = rw_cdb(cdb, 0x28, 16, 1, false);
     lun(0, cdb, n, D_OUT, NULL, 4096, &r);
-    DIFF(r.action == ANS_SCSI_READ,
-         "READ with SRB_FLAGS_DATA_OUT: stornvme reads (0x97a0), the code refuses 5/24h");
+    CHECK(is_rw(&r, ANS_SCSI_READ, 16, 1, false));
     lun(0, cdb, n, D_IN | D_OUT, NULL, 4096, &r);
-    DIFF(r.action == ANS_SCSI_READ,
-         "READ with both direction bits (unspecified direction): stornvme reads, the code "
-         "refuses 5/24h");
+    CHECK(is_rw(&r, ANS_SCSI_READ, 16, 1, false));
     n = rw_cdb(cdb, 0x2a, 16, 1, false);
     lun(0, cdb, n, D_IN, NULL, 4096, &r);
-    DIFF(r.action == ANS_SCSI_WRITE,
-         "WRITE with SRB_FLAGS_DATA_IN: stornvme writes (0x97a0), the code refuses 5/24h");
+    CHECK(is_rw(&r, ANS_SCSI_WRITE, 16, 1, false));
     lun(0, cdb, n, D_IN | D_OUT, NULL, 4096, &r);
-    DIFF(r.action == ANS_SCSI_WRITE,
-         "WRITE with both direction bits (unspecified direction): stornvme writes, the code "
-         "refuses 5/24h");
+    CHECK(is_rw(&r, ANS_SCSI_WRITE, 16, 1, false));
 }
 
 /* ------------------------------------------------------------------------------- */
@@ -1807,12 +1804,10 @@ static void test_scsi_write_buffer(void)
     download_cdb(cdb, 0, 0x1000);
     lun(0, cdb, 10, D_OUT, b, 0x800, &r);
     CHECK(refused(&r, ANS_SRB_INVALID_REQUEST, 0x24));
-    /* stornvme sends a length of 0 on (NUMD FFFFFFFFh) */
+    /* stornvme sends a length of 0 on (NUMD FFFFFFFFh); so does the driver (user's decision) */
     download_cdb(cdb, 0, 0);
     lun(0, cdb, 10, D_OUT, b, 0x1000, &r);
-    DIFF(r.action == ANS_SCSI_ADMIN && r.admin.cmd.cdw10 == 0xffffffffu,
-         "WRITE BUFFER download of 0 bytes: stornvme sends it (NUMD FFFFFFFFh, 0x20558), the "
-         "code refuses 5/24h");
+    CHECK(r.action == ANS_SCSI_ADMIN && r.admin.cmd.cdw10 == 0xffffffffu && r.admin.bytes == 0);
     free(b);
     /* more than one command may carry */
     b = mem(MAX_XFER + 4, 0x5a);
@@ -2772,7 +2767,8 @@ static void test_proto_log(void)
               bytes == 0x200);
         CHECK(log_query(2, true, per_lun[i], 0x200, &nsid, &bytes, &r) && nsid == 0xffffffffu);
     }
-    CHECK(log_query(0, false, 0xc0, 6, &nsid, &bytes, &r) && bytes == 4);
+    CHECK(log_query(0, false, 0xc0, 6, &nsid, &bytes, &r) && bytes == 6 &&
+          ((r.cmd.cmd.cdw10 >> 16) & 0xfff) == 0); /* 6 bytes copied, NUMD 6/4 - 1 */
     DIFF(log_query(1, false, 0x06, 0x234, &nsid, &bytes, &r) && nsid == 0xffffffffu,
          "log page 06h for a LUN: stornvme reads it with NSID FFFFFFFFh (0x21a58), the code "
          "with the LUN's");
@@ -2837,16 +2833,21 @@ static void test_proto_log(void)
     fixture();
 
     /*
-     * Longer than one command. Without LPA bit 2 the controller takes no offset, so only
-     * the first piece is read and DataLength says how much (findings/0092): asked again,
-     * it would send the same part.
+     * Longer than one command, without LPA bit 2, as stornvme reads it (0x7ef0, 0x20e60):
+     * in pieces all the same, the count in CDW10 bits 27:16 only, no offset.
      */
-    b = query(2, 0xc0, 0, 0x50000, &len);
+    b = query(2, 0xc0, 0x1000, 0x50000, &len);
     proto_lun(0, b, len, &r);
-    CHECK(command_is(&r, 0x02, 0xffffffffu, 0xc0u | ((MAX_XFER / 4 - 1) << 16), 0, MAX_XFER,
-                     0x50, false));
+    CHECK(command_is(&r, 0x02, 0xffffffffu, 0xc0u | (((MAX_XFER / 4 - 1) & 0xfffu) << 16), 0,
+                     MAX_XFER, 0x50, false) &&
+          upper_is(&r, 0, 0, 0, 0));
     proto_end(0, false, b, len, 0, 0, &r);
-    CHECK(answered(&r, ANS_SRB_SUCCESS) && get32(b + 0x38) == MAX_XFER);
+    CHECK(command_is(&r, 0x02, 0xffffffffu,
+                     0xc0u | ((((0x50000u - MAX_XFER) / 4 - 1) & 0xfffu) << 16), 0,
+                     0x50000u - MAX_XFER, 0x50 + MAX_XFER, false) &&
+          upper_is(&r, 0, 0, 0, 0));
+    proto_end(0, false, b, len, 0, 0, &r);
+    CHECK(answered(&r, ANS_SRB_SUCCESS) && get32(b + 0x38) == 0x50000);
     free(b);
     /* with LPA bit 2, as stornvme: the rest with more commands, offset and place moved on */
     g_info.lpa = 0x04;
@@ -2877,13 +2878,25 @@ static void test_proto_log(void)
     CHECK(r.complete && r.srb_status != ANS_SRB_SUCCESS && get32(b + 0x38) == 0);
     free(b);
     fixture();
-    /* a log of 1 to 3 bytes */
+    /*
+     * A log of 1 to 3 bytes, sent as stornvme sends it (0x7ef0): the count is 0 dwords
+     * minus one, FFFh in CDW10 bits 27:16, or NUMDL and NUMDU FFFFh with LPA bit 2; the
+     * bytes asked for are copied (user's decision, findings/0092)
+     */
     b = query(2, 0xc0, 0, 2, &len);
     proto_lun(0, b, len, &r);
-    BUG(r.complete || r.cmd.bytes == 4 * (((r.cmd.cmd.cdw10 >> 16) & 0xffff) + 1),
-        "a log page of 2 bytes becomes a command of 0 bytes with NUMDL FFFFh: the controller "
-        "is told to write 256 KiB and given no memory");
+    CHECK(!r.complete && r.cmd.bytes == 2 && ((r.cmd.cmd.cdw10 >> 16) & 0xffff) == 0x0fff &&
+          (r.cmd.cmd.cdw11 & 0xffff) == 0);
+    proto_end(0, false, b, len, 0, 0, &r);
+    CHECK(answered(&r, ANS_SRB_SUCCESS) && get32(b + 0x38) == 2);
     free(b);
+    g_info.lpa = 0x04;
+    b = query(2, 0xc0, 0, 2, &len);
+    proto_lun(0, b, len, &r);
+    CHECK(!r.complete && r.cmd.bytes == 2 && (r.cmd.cmd.cdw10 >> 16) == 0xffff &&
+          (r.cmd.cmd.cdw11 & 0xffff) == 0xffff);
+    free(b);
+    fixture();
 
     /* "Ex": the caller's own dwords; NSID by SubValue5 */
     b = query(4, 0x03ff00c0u, 0, 0x1000, &len);

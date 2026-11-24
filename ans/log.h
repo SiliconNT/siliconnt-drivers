@@ -84,13 +84,15 @@ enum ans_log_counter {
     ANS_LC_READS_OK,
     ANS_LC_READS_FAILED,     /* completed by the controller with an error status */
     ANS_LC_READS_REFUSED,    /* not sent: the core refused, or the controller is not up */
-    ANS_LC_READS_ABORTED,    /* sent, then completed by the miniport when it stopped the
-                                controller (halt, reset, crash) */
+    ANS_LC_READS_ABORTED,    /* commands of the I/O queue (reads, writes, flushes,
+                                deallocations) sent, then completed by the miniport when it
+                                stopped the controller (halt, recovery, crash) */
     ANS_LC_BYTES_READ_LO,    /* bytes read successfully, low and high halves */
     ANS_LC_BYTES_READ_HI,
-    ANS_LC_WRITES_REFUSED,   /* commands that write, refused (each one also logged,
-                                up to ANS_LOG_WRITE_LINES lines) */
-    ANS_LC_PASSTHROUGH_REFUSED, /* SRB_FUNCTION_IO_CONTROL and _PROTOCOL_COMMAND */
+    ANS_LC_WRITES_REFUSED,   /* writes not sent: the core refused, or the controller is not
+                                up (version 1 counted writes refused for being writes) */
+    ANS_LC_PASSTHROUGH_REFUSED, /* SRB_FUNCTION_IO_CONTROL and _PROTOCOL_COMMAND answered
+                                   with an error before any NVMe command */
     ANS_LC_STATS_MSGS_IGNORED,  /* ans_get_stats(), copied after each interrupt, DPC,
                                    start and stop */
     ANS_LC_STATS_MSGS_REFUSED,
@@ -102,10 +104,24 @@ enum ans_log_counter {
     ANS_LC_BLOCK_SIZE,
     ANS_LC_MDTS_BYTES,
     ANS_LC_LINES,            /* lines written */
+    /* added for writing (SiliconNT plan 0014); the layout of the page stays version 1 */
+    ANS_LC_WRITES_SENT,
+    ANS_LC_WRITES_OK,
+    ANS_LC_WRITES_FAILED,
+    ANS_LC_BYTES_WRITTEN_LO,
+    ANS_LC_BYTES_WRITTEN_HI,
+    ANS_LC_FLUSHES,          /* flushes sent */
+    ANS_LC_DEALLOCATES,      /* deallocations (TRIM) sent */
+    ANS_LC_IO_FAILED_OTHER,  /* flushes and deallocations the controller failed */
+    ANS_LC_WORKER_COMMANDS,  /* NVMe commands the worker ran (SCSI translations, pass-through) */
+    ANS_LC_WORKER_FAILED,    /* of them, those that timed out or could not be sent */
+    ANS_LC_RESETS,           /* reset requests and HwResetBus calls */
+    ANS_LC_RECOVERIES,       /* the controller brought down and up again */
+    ANS_LC_RECOVERIES_FAILED,/* of them, those after which it did not come up */
+    ANS_LC_BUSY,             /* requests answered SRB_STATUS_BUSY */
+    ANS_LC_NAMESPACES,       /* namespaces reported as LUNs (latest) */
     ANS_LOG_COUNTERS
 };
-
-#define ANS_LOG_WRITE_LINES 256 /* refused writes logged one by one, then only counted */
 
 /* Where the adapter stands, for ANS_LC_PHASE. */
 enum ans_phase {
@@ -115,7 +131,8 @@ enum ans_phase {
     ANS_PHASE_UP,             /* the disk is there */
     ANS_PHASE_START_FAILED,   /* ans_start() failed: the device did not start */
     ANS_PHASE_STOPPED,        /* stopped for shutdown, removal, or halted */
-    ANS_PHASE_REFUSED         /* HwFindAdapter refused (dump mode, bad resources ...) */
+    ANS_PHASE_REFUSED,        /* HwFindAdapter refused (dump mode, bad resources ...) */
+    ANS_PHASE_RECOVERING      /* brought down and up again after a reset or an error */
 };
 
 /* DriverEntry: writes the page headers; timestamps count from now. */

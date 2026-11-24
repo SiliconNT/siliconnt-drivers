@@ -50,6 +50,8 @@
     <ClCompile Include="miniport.c" />
     <ClCompile Include="env_storport.c" />
     <ClCompile Include="scsi.c" />
+    <ClCompile Include="protocol.c" />
+    <ClCompile Include="resfilter.c" />
     <ClCompile Include="dsd.c" />
     <ClCompile Include="log.c" />
     <ClCompile Include="format.c" />

@@ -7,20 +7,22 @@ the SiliconNT repository (`docs/DESIGN.md`).
 
 | Directory | Device | State |
 |---|---|---|
-| `ans/` | Internal disk controller, `ACPI\SLNT0001` | Read-only Storport miniport: starts the controller's coprocessor, shows the internal disk to Windows as write protected, reads; refuses every command that writes and every pass-through request. Not yet run on a Mac. No crash dump or hibernation. |
+| `ans/` | Internal disk controller, `ACPI\SLNT0001` | Storport miniport: starts the controller's coprocessor, shows every namespace to Windows as a disk, reads, writes, flushes and deallocates, answers SCSI and NVMe pass-through requests as Windows's own NVMe driver does, and brings the controller down and up again after a command times out. Not yet run on a Mac. No crash dump or hibernation. |
 
 `ans/` in more detail:
 
 | Path | What |
 |---|---|
-| `ans/core/` | Everything that talks to the controller (coprocessor, mailbox, SART, NVMe queues, reset), from m1n1 v1.9.9's MIT files (`LICENSE.m1n1`). Plain C with no operating system in it: the same code runs in the m1n1 test guest and, later, the firmware. The only NVMe commands it can send are on a whitelist: create and delete the I/O queues, identify, read. `ans_core.h` and `ans_env.h` are its interface. |
+| `ans/core/` | Everything that talks to the controller (coprocessor, mailbox, SART, NVMe queues, reset), from m1n1 v1.9.9's MIT files (`LICENSE.m1n1`). Plain C with no operating system in it: the same code runs in the m1n1 test guest and the firmware. It sends any NVMe command its caller gives it. `ans_core.h` and `ans_env.h` are its interface. |
 | `ans/core/test/` | The model test: the core against a fake controller on the host. |
-| `ans/miniport.c` | Storport's entry points. |
+| `ans/miniport.c` | Storport's entry points, and the worker that runs admin commands and recovers the controller. |
 | `ans/env_storport.c` | The core's environment on Windows (registers, memory for the device, waiting, the log). |
-| `ans/scsi.c` | What the disk answers to SCSI commands; refuses writes. |
+| `ans/scsi.c` | What each namespace's disk answers to SCSI commands, as `stornvme.sys` answers. |
+| `ans/protocol.c` | NVMe requests from Windows: protocol-specific queries, temperature, firmware, `IOCTL_STORAGE_PROTOCOL_COMMAND`. |
+| `ans/resfilter.c` | Keeps only the two interrupts the driver uses in the device's resource requirements. |
 | `ans/dsd.c` | Reads the ACPI node's `_DSD`. |
 | `ans/log.c`, `format.c` | The driver's log: a ring in the driver's own memory, readable without a debugger (see below). |
-| `ans/test/` | The host test of `scsi.c`, `dsd.c` and `format.c`. |
+| `ans/test/` | The host test of `scsi.c`, `protocol.c`, `resfilter.c`, `dsd.c` and `format.c`. |
 
 The drivers are test-signed. A machine runs them only with test signing turned on in its
 boot configuration; the SiliconNT boot disk does that.
@@ -87,8 +89,8 @@ powershell -ExecutionPolicy Bypass -File .\test.ps1
 ```
 
 Runs, with the EWDK's compiler on the host (x64, AddressSanitizer): the model test of the
-core (`out\test\model_test.exe`) and the host test of the miniport's SCSI layer, `_DSD`
-parser and formatter (`out\test\host_test.exe`); then builds the core as ARM64 kernel
+core (`out\test\model_test.exe`) and the host test of the miniport's SCSI layer, protocol
+requests, resource filter, `_DSD` parser and formatter (`out\test\host_test.exe`); then builds the core as ARM64 kernel
 code. Each test program prints one line per test and a summary; the script stops at the
 first failure and ends with `Model test and host test passed`.
 

@@ -210,17 +210,19 @@ uint32_t ans_env_wait(struct ans_env *env, uint32_t usec)
     if (usec == 0)
         usec = 1;
     if (!env->passive) {
-        /* the core waits only inside ans_start() and ans_stop(); this would be a bug */
+        /* the core waits only in ans_start(), ans_stop() and ans_admin(); this is a bug */
         ans_log("env: wait outside start or stop, spinning %u us", usec);
         StorPortStallExecution(usec);
         return usec;
     }
 
     t0 = now_ticks(env);
+    env->waiting = true; /* the interrupt handler queues the DPC that wakes this */
     lock_give_up(env);
     timeout.QuadPart = -10 * (LONGLONG)usec;
     StorPortWaitForSingleObject(env->dev, &env->wake, FALSE, &timeout);
     lock_take_back(env);
+    env->waiting = false;
     t1 = now_ticks(env);
 
     if (env->freq.QuadPart <= 0 || t1 <= t0)

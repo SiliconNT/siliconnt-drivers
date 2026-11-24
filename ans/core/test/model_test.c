@@ -697,21 +697,46 @@ static void test_deallocate(void)
     const struct fake_cmd_record *c = fake_last_cmd(&r->f, 1, 0x09);
     CHECK(c && c->cdw10 == ANS_MAX_RANGES - 1 && c->cdw11 == 4);
 
-    /* namespace 3; then too many, none, past the end */
+    /* namespace 3; then too many, and no such namespace: refused */
     memset(&d, 0, sizeof(d));
     struct ans_range end = {0x8000 - 4, 4};
     r->env.no_wait++;
     CHECK(ans_deallocate(&r->core, 3, 3, &end, 1) == ANS_OK);
     uint32_t bells = r->f.doorbells;
     CHECK(ans_deallocate(&r->core, 4, 1, ranges, ANS_MAX_RANGES + 1) == ANS_ERR_INVALID);
-    CHECK(ans_deallocate(&r->core, 4, 1, ranges, 0) == ANS_ERR_INVALID);
-    struct ans_range past = {0x8000 - 4, 5};
-    CHECK(ans_deallocate(&r->core, 4, 3, &past, 1) == ANS_ERR_INVALID);
     CHECK(ans_deallocate(&r->core, 4, 6, &end, 1) == ANS_ERR_INVALID);
     CHECK(r->f.doorbells == bells);
     r->env.no_wait--;
     poll(r, &d);
     CHECK(d.done[3] && d.status[3] == 0);
+
+    /*
+     * As stornvme: past the end is sent and the controller answers LBA Out of Range (80h);
+     * none is sent with NR FFh, 256 ranges of nothing, the stale page zeroed first
+     */
+    memset(&d, 0, sizeof(d));
+    struct ans_range past = {0x8000 - 4, 5};
+    r->env.no_wait++;
+    CHECK(ans_deallocate(&r->core, 4, 3, &past, 1) == ANS_OK);
+    r->env.no_wait--;
+    poll(r, &d);
+    CHECK(d.done[4] && d.status[4] == 0x80);
+    memset(&d, 0, sizeof(d));
+    r->f.nranges = 0; /* the fake keeps FAKE_RANGES of them */
+    uint32_t before = r->f.nranges;
+    r->env.no_wait++;
+    CHECK(ans_deallocate(&r->core, 2, 1, NULL, 0) == ANS_OK);
+    r->env.no_wait--;
+    poll(r, &d);
+    CHECK(d.done[2] && d.status[2] == 0);
+    c = fake_last_cmd(&r->f, 1, 0x09);
+    CHECK(c && c->cdw10 == 0xff && c->cdw11 == 4);
+    CHECK(r->f.nranges == before + ANS_MAX_RANGES);
+    bool zero = true;
+    for (uint32_t i = before; i < r->f.nranges; i++)
+        if (r->f.ranges[i].lba || r->f.ranges[i].blocks || r->f.ranges[i].cattr)
+            zero = false;
+    CHECK(zero);
     stop(r);
     rig_finish(r);
 }

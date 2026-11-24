@@ -1310,16 +1310,18 @@ int ans_deallocate(struct ans_core *core, uint16_t tag, uint32_t nsid,
     if (r)
         return r;
     ns = ans_get_ns(core, nsid);
-    if (!ns || !ranges || nranges == 0 || nranges > ANS_MAX_RANGES) {
+    if (!ns || (nranges && !ranges) || nranges > ANS_MAX_RANGES) {
         ans_log(core, "nvme: deallocate of %u ranges of namespace %u refused", nranges, nsid);
         return ANS_ERR_INVALID;
     }
+    /*
+     * As stornvme (sub_14000aee0): the page zeroed, then the ranges as given. Ranges past
+     * the namespace's end are the controller's to answer; no ranges at all is sent too,
+     * with NR FFh: 256 ranges of nothing.
+     */
+    for (size_t at = 0; at < NVME_PAGE; at += 8)
+        ans_dma_write64(core, page, off + at, 0);
     for (uint32_t i = 0; i < nranges; i++) {
-        if (ranges[i].lba > ns->blocks || ranges[i].blocks > ns->blocks - ranges[i].lba) {
-            ans_log(core, "nvme: deallocate of %u blocks at %llu of namespace %u refused",
-                    ranges[i].blocks, (unsigned long long)ranges[i].lba, nsid);
-            return ANS_ERR_INVALID;
-        }
         ans_dma_write64(core, page, off + NVME_DSM_RANGE * (size_t)i,
                         (uint64_t)ranges[i].blocks << 32);
         ans_dma_write64(core, page, off + NVME_DSM_RANGE * (size_t)i + 8, ranges[i].lba);
@@ -1328,7 +1330,7 @@ int ans_deallocate(struct ans_core *core, uint16_t tag, uint32_t nsid,
     cmd.opcode = NVME_CMD_DSM;
     cmd.nsid = nsid;
     cmd.prp1 = page->dva + off;
-    cmd.cdw10 = nranges - 1;
+    cmd.cdw10 = (nranges - 1) & 0xffu; /* NR, 0-based */
     cmd.cdw11 = (uint32_t)NVME_DSM_AD;
     return io_submit(core, tag, &cmd);
 }

@@ -965,11 +965,17 @@ static void read_write(const struct ans_ns *ns, const uint8_t *cdb, uint32_t srb
     reply->action = write ? ANS_SCSI_WRITE : ANS_SCSI_READ;
 }
 
-static void unmap(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *ns, const uint8_t *cdb,
-                  const uint8_t *buf, uint32_t buf_len, struct ans_range *ranges,
-                  uint32_t max_ranges, struct ans_scsi_reply *reply)
+/*
+ * As stornvme (sub_14000aee0, findings/0092): every descriptor becomes a range as it is,
+ * those of no blocks and those past the namespace's end too (the controller answers);
+ * none is sent as well (NR FFh). DMRL, an NVMe 2.0 field, is not read: without it the
+ * limit is 256.
+ */
+static void unmap(const struct ans_scsi_ctrl *ctrl, const uint8_t *cdb, const uint8_t *buf,
+                  uint32_t buf_len, struct ans_range *ranges, uint32_t max_ranges,
+                  struct ans_scsi_reply *reply)
 {
-    uint32_t n, used = 0;
+    uint32_t n;
 
     if (!deallocate_supported(ctrl) || (cdb[1] & 1)) {
         refuse(reply, ANS_SRB_INVALID_REQUEST, ASC_INVALID_FIELD_CDB);
@@ -979,32 +985,18 @@ static void unmap(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *ns, con
         refuse(reply, ANS_SRB_BAD_SRB_BLOCK_LENGTH, ASC_INVALID_FIELD_CDB);
         return;
     }
-    n = be16(buf + 2) / 16;
+    n = be16(buf + 2) >> 4;
+    /* stornvme reads the descriptors without looking where the parameters end: not here */
     if (n > ANS_MAX_RANGES || n > max_ranges || 8 + 16 * n > buf_len) {
         refuse(reply, ANS_SRB_BAD_SRB_BLOCK_LENGTH, ASC_INVALID_FIELD_CDB);
         return;
     }
     for (uint32_t i = 0; i < n; i++) {
         const uint8_t *d = buf + 8 + 16 * i;
-        uint64_t lba = be64(d);
-        uint32_t blocks = be32(d + 8);
-
-        if (blocks == 0)
-            continue;
-        if (lba >= ns->blocks || blocks > ns->blocks - lba) {
-            ans_scsi_fail(reply, ANS_SRB_ERROR, ANS_SENSE_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE,
-                          0);
-            return;
-        }
-        ranges[used].lba = lba;
-        ranges[used].blocks = blocks;
-        used++;
+        ranges[i].lba = be64(d);
+        ranges[i].blocks = be32(d + 8);
     }
-    if (used == 0) {
-        good(reply);
-        return;
-    }
-    reply->nranges = used;
+    reply->nranges = n;
     reply->action = ANS_SCSI_UNMAP;
 }
 
@@ -1093,7 +1085,7 @@ void ans_scsi_execute(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *ns,
                 reply->action = ANS_SCSI_FLUSH;
             return;
         case OP_UNMAP:
-            unmap(ctrl, ns, cdb, buf, buf_len, ranges, max_ranges, reply);
+            unmap(ctrl, cdb, buf, buf_len, ranges, max_ranges, reply);
             return;
         case OP_MODE_SENSE6:
         case OP_MODE_SENSE10:

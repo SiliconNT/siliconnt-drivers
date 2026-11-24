@@ -1147,22 +1147,32 @@ static void test_scsi_unmap(void)
     uint8_t *b;
 
     fixture();
-    /* the descriptors go into the caller's array; one of no blocks is left out */
+    /*
+     * As stornvme (sub_14000aee0): every descriptor goes into the caller's array as it is,
+     * one of no blocks too (user's decision, findings/0092)
+     */
     ranges = malloc(3 * sizeof(*ranges));
     b = unmap_params(3, lba3, count3, &len);
     unmap(0, 0, b, len, ranges, 3, &r);
-    CHECK(r.action == ANS_SCSI_UNMAP && r.nranges == 2 && ranges[0].lba == 100 &&
-          ranges[0].blocks == 8 && ranges[1].lba == 0 && ranges[1].blocks == 1);
+    CHECK(r.action == ANS_SCSI_UNMAP && r.nranges == 3 && ranges[0].lba == 100 &&
+          ranges[0].blocks == 8 && ranges[1].lba == 5 && ranges[1].blocks == 0 &&
+          ranges[2].lba == 0 && ranges[2].blocks == 1);
     free(b);
     free(ranges);
-    /* only blocks of no length: nothing to send */
+    /* only blocks of no length: sent all the same */
     lba[0] = 7;
     count[0] = 0;
     b = unmap_params(1, lba, count, &len);
     unmap(0, 0, b, len, g_ranges, ANS_MAX_RANGES, &r);
-    CHECK(good(&r));
+    CHECK(r.action == ANS_SCSI_UNMAP && r.nranges == 1 && g_ranges[0].lba == 7 &&
+          g_ranges[0].blocks == 0);
     free(b);
-    /* the last block of namespace 2; past it, what the controller answers (80h) */
+    /* no descriptors: sent, the core makes it NR FFh */
+    b = mem(0x18, 0); /* the 24 bytes stornvme wants, no descriptor in them */
+    unmap(0, 0, b, 0x18, g_ranges, ANS_MAX_RANGES, &r);
+    CHECK(r.action == ANS_SCSI_UNMAP && r.nranges == 0);
+    free(b);
+    /* the last block of namespace 2, and past it: sent, the controller answers (80h) */
     lba[0] = 767;
     count[0] = 1;
     b = unmap_params(1, lba, count, &len);
@@ -1172,24 +1182,15 @@ static void test_scsi_unmap(void)
     count[0] = 2;
     b = unmap_params(1, lba, count, &len);
     unmap(1, 0, b, len, g_ranges, ANS_MAX_RANGES, &r);
-    CHECK(failed(&r, ANS_SRB_ERROR, 5, 0x21, 0));
-    free(b);
-    lba[0] = 768;
-    count[0] = 1;
-    b = unmap_params(1, lba, count, &len);
-    unmap(1, 0, b, len, g_ranges, ANS_MAX_RANGES, &r);
-    CHECK(failed(&r, ANS_SRB_ERROR, 5, 0x21, 0));
+    CHECK(r.action == ANS_SCSI_UNMAP && r.nranges == 1 && g_ranges[0].lba == 767 &&
+          g_ranges[0].blocks == 2);
     free(b);
     lba[0] = 0x8000000000000000ull;
-    b = unmap_params(1, lba, count, &len);
-    unmap(0, 0, b, len, g_ranges, ANS_MAX_RANGES, &r);
-    CHECK(failed(&r, ANS_SRB_ERROR, 5, 0x21, 0));
-    free(b);
-    lba[0] = 1;
     count[0] = 0xffffffffu;
     b = unmap_params(1, lba, count, &len);
     unmap(0, 0, b, len, g_ranges, ANS_MAX_RANGES, &r);
-    CHECK(failed(&r, ANS_SRB_ERROR, 5, 0x21, 0));
+    CHECK(r.action == ANS_SCSI_UNMAP && r.nranges == 1 &&
+          g_ranges[0].lba == 0x8000000000000000ull && g_ranges[0].blocks == 0xffffffffu);
     free(b);
 
     /* ANCHOR */
@@ -2168,6 +2169,7 @@ static const char *reply_problem(const struct ans_scsi_reply *r, uint8_t op,
                                  const struct ans_ns *ns, uint32_t len,
                                  const struct ans_range *ranges)
 {
+    (void)ranges; /* UNMAP's ranges go out as the parameters have them (stornvme) */
     if (r->opcode != op)
         return "the opcode is not in the reply";
     switch (r->action) {
@@ -2196,12 +2198,9 @@ static const char *reply_problem(const struct ans_scsi_reply *r, uint8_t op,
         case ANS_SCSI_FLUSH:
             return op == 0x35 ? NULL : "a flush from another opcode";
         case ANS_SCSI_UNMAP:
-            if (op != 0x42 || !ns || r->nranges == 0 || r->nranges > SWEEP_RANGES)
+            /* no ranges, ranges of no blocks and ranges past the end are sent (stornvme) */
+            if (op != 0x42 || !ns || r->nranges > SWEEP_RANGES)
                 return "a bad UNMAP";
-            for (uint32_t i = 0; i < r->nranges; i++)
-                if (ranges[i].blocks == 0 || ranges[i].lba >= ns->blocks ||
-                    ranges[i].blocks > ns->blocks - ranges[i].lba)
-                    return "an UNMAP range past the namespace";
             return NULL;
         case ANS_SCSI_ADMIN:
             if (r->admin.bytes > 2u * 1024u * 1024u)

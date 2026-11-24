@@ -1007,14 +1007,27 @@ static void execute(struct fake *f, int q, uint32_t tag)
                 status = 0x2;
                 break;
             }
+            {
+                bool past = false; /* LBA Out of Range: nothing is deallocated */
+                for (uint32_t k = 0; k < dc.n; k++) {
+                    uint32_t blocks;
+                    uint64_t lba;
+                    memcpy(&blocks, dc.raw + 16 * k + 4, 4);
+                    memcpy(&lba, dc.raw + 16 * k + 8, 8);
+                    if (lba > ns_size(f, nsid) || blocks > ns_size(f, nsid) - lba)
+                        past = true;
+                }
+                if (past) {
+                    status = 0x80;
+                    break;
+                }
+            }
             for (uint32_t k = 0; k < dc.n && f->nranges < FAKE_RANGES; k++) {
                 struct fake_range *r = &f->ranges[f->nranges++];
                 r->nsid = nsid;
                 memcpy(&r->cattr, dc.raw + 16 * k, 4);
                 memcpy(&r->blocks, dc.raw + 16 * k + 4, 4);
                 memcpy(&r->lba, dc.raw + 16 * k + 8, 8);
-                if (r->lba + r->blocks > ns_size(f, nsid))
-                    fake_violation(f, "deallocate past the end of namespace %u", nsid);
             }
             break;
         }

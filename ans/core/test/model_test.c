@@ -1142,6 +1142,19 @@ static void test_write_cache_saveable(void)
     struct rig *r = rig_new(3, false);
     const struct ans_info *info = ans_get_info(&r->core);
 
+    /* the firmware's start (ANS_START_PLAIN): never asked, whatever the controller says */
+    r->f.oncs = 4 | 0x10;
+    r->f.feature_caps[6] = 0x1;
+    CHECK(start(r) == ANS_OK);
+    CHECK(count_cmds(&r->f, 0, 0x0a) == 0);
+    CHECK(!info->wc_saveable);
+    stop(r);
+    r->f.oncs = 4;
+    r->f.feature_caps[6] = 0;
+
+    /* the Windows miniport's (ANS_START_STORNVME) from here on */
+    r->cfg.steps = ANS_START_STORNVME;
+
     /* the M4 (R47): ONCS 4, no Select field: not asked */
     CHECK(start(r) == ANS_OK);
     CHECK(count_cmds(&r->f, 0, 0x0a) == 0);
@@ -1195,6 +1208,7 @@ static void test_write_cache_saveable(void)
 
     /* no answer: the start fails as for any other of its admin commands */
     r = rig_new(3, false);
+    r->cfg.steps = ANS_START_STORNVME;
     r->f.oncs = 4 | 0x10;
     r->f.hang_admin_opcode = 0x0a;
     check_failed_start(r, ANS_ERR_TIMEOUT,
@@ -1263,6 +1277,55 @@ static void test_mdts_too_small(void)
     r->f.mdts = 5; /* 128 KiB */
     check_failed_start(r, ANS_ERR_DEVICE, "takes at most 131072 bytes", 1);
     CHECK(count_cmds(&r->f, 0, 0x05) == 0);
+    rig_finish(r);
+}
+
+/* max_transfer 0: what the controller takes, at most ANS_MAX_TRANSFER. */
+static void test_max_transfer_from_mdts(void)
+{
+    static const struct {
+        uint8_t mdts;
+        uint32_t bytes;
+    } t[] = {
+        {5, 128 * KIB},         /* less than the miniport's 252 KiB */
+        {8, 1024 * KIB},        /* the M4's */
+        {0, ANS_MAX_TRANSFER},  /* no limit */
+        {9, 2048 * KIB},        /* exactly ANS_MAX_TRANSFER */
+        {10, ANS_MAX_TRANSFER}, /* 4 MiB */
+        {31, ANS_MAX_TRANSFER}, /* more than 32 bits hold: no limit */
+    };
+
+    for (unsigned i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        struct rig *r = rig_new(3, false);
+        const struct ans_info *info = ans_get_info(&r->core);
+
+        r->cfg.max_transfer = 0;
+        r->f.mdts = t[i].mdts;
+        CHECK(start(r) == ANS_OK);
+        CHECK(info->max_transfer == t[i].bytes);
+        /* the largest read goes through, one block more is not sent */
+        struct buf b = buf_new(r, (size_t)t[i].bytes + 4096);
+        struct ans_segment seg = {b.dva, t[i].bytes};
+        struct done_rec d = {0};
+        CHECK(t_read(r, 0, 5, t[i].bytes / 4096, &seg, 1) == ANS_OK);
+        poll(r, &d);
+        CHECK(d.count == 1 && d.status[0] == 0);
+        CHECK(data_ok(b.va, 5, t[i].bytes, 4096));
+        seg.len = t[i].bytes + 4096;
+        CHECK(t_read(r, 0, 5, t[i].bytes / 4096 + 1, &seg, 1) == ANS_ERR_INVALID);
+        CHECK(count_cmds(&r->f, 1, 0x02) == 1);
+        stop(r);
+        CHECK(start(r) == ANS_OK); /* read again at each start */
+        CHECK(info->max_transfer == t[i].bytes);
+        stop(r);
+        rig_finish(r);
+    }
+
+    /* a value of the caller's own is kept, as before */
+    struct rig *r = rig_new(3, false);
+    CHECK(start(r) == ANS_OK);
+    CHECK(ans_get_info(&r->core)->max_transfer == MAX_XFER);
+    stop(r);
     rig_finish(r);
 }
 
@@ -1731,16 +1794,17 @@ static void test_bad_configuration(void)
 {
     struct rig *r = rig_new(3, false);
     struct ans_config good = r->cfg;
-    struct ans_config bad[6];
-    for (int i = 0; i < 6; i++)
+    struct ans_config bad[7];
+    for (int i = 0; i < 7; i++)
         bad[i] = good;
     bad[0].io_depth = 0;
     bad[1].io_depth = ANS_MAX_IO_DEPTH + 1;
     bad[2].sart_version = 1;
     bad[3].sart_version = 5;
-    bad[4].max_transfer = 0;
+    bad[4].io_depth = 0xffffffffu;
     bad[5].max_transfer = ANS_MAX_TRANSFER + 4096;
-    for (int i = 0; i < 6; i++)
+    bad[6].steps = (enum ans_start_steps)(ANS_START_STORNVME + 1);
+    for (int i = 0; i < 7; i++)
         CHECK(ans_start(&r->core, &r->env, &bad[i]) == ANS_ERR_INVALID);
     CHECK(r->f.reg_writes == 0);
     CHECK(ans_get_state(&r->core) == ANS_OFF);
@@ -1833,6 +1897,7 @@ static const struct test tests[] = {
     {"admin_command_hangs", test_admin_command_hangs},
     {"admin_command_fails", test_admin_command_fails},
     {"mdts_too_small", test_mdts_too_small},
+    {"max_transfer_from_mdts", test_max_transfer_from_mdts},
     {"sleep_never_acked", test_sleep_never_acked},
     {"read_hangs_then_halt", test_read_hangs_then_halt},
     {"halt_during_start", test_halt_during_start},

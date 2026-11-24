@@ -714,12 +714,19 @@ static int nvme_identify(struct ans_core *core)
                 info->mdts_bytes, core->config.max_transfer);
         return ANS_ERR_DEVICE;
     }
+    if (core->config.max_transfer)
+        info->max_transfer = core->config.max_transfer;
+    else if (info->mdts_bytes && info->mdts_bytes < ANS_MAX_TRANSFER)
+        info->max_transfer = info->mdts_bytes;
+    else
+        info->max_transfer = ANS_MAX_TRANSFER;
     return ANS_OK;
 }
 
 /*
  * Whether the volatile write cache feature can be saved, asked as stornvme asks
- * (NVMeControllerGetFeaturesSupportedCacheCapabilities): only with a volatile write cache,
+ * (NVMeControllerGetFeaturesSupportedCacheCapabilities), so only for ANS_START_STORNVME:
+ * only with a volatile write cache,
  * a version register above 1.0 and ONCS saying Get Features takes a Select field; Get
  * Features 06h with SEL 3, no namespace, no data. Answered with an error, it cannot.
  */
@@ -732,7 +739,8 @@ static int nvme_wc_saveable(struct ans_core *core)
     int r;
 
     info->wc_saveable = false;
-    if (!(info->vwc & 1) || (major <= 1 && minor == 0) || !(info->oncs & NVME_ONCS_SAVE_SELECT))
+    if (core->config.steps != ANS_START_STORNVME || !(info->vwc & 1) ||
+        (major <= 1 && minor == 0) || !(info->oncs & NVME_ONCS_SAVE_SELECT))
         return ANS_OK;
     nvme_cmd_zero(&cmd);
     cmd.opcode = NVME_ADMIN_CMD_GET_FEATURES;
@@ -784,6 +792,7 @@ static void reset_state(struct ans_core *core)
     info->blocks = 0;
     info->block_size = 0;
     info->mdts_bytes = 0;
+    info->max_transfer = 0;
     info->serial[0] = info->model[0] = info->firmware[0] = '\0';
     info->nn = 0;
     info->wc_saveable = false;
@@ -1053,11 +1062,13 @@ int ans_start(struct ans_core *core, struct ans_env *env, const struct ans_confi
     core->env = env;
 
     if (config->io_depth < 1 || config->io_depth > ANS_MAX_IO_DEPTH ||
-        config->max_transfer < 1 || config->max_transfer > ANS_MAX_TRANSFER ||
+        config->max_transfer > ANS_MAX_TRANSFER ||
         (config->sart_version != 0 && config->sart_version != 2 && config->sart_version != 3 &&
-         config->sart_version != 4)) {
-        ans_log(core, "ans: bad configuration: io_depth %u max_transfer %u sart_version %u",
-                config->io_depth, config->max_transfer, config->sart_version);
+         config->sart_version != 4) ||
+        (config->steps != ANS_START_PLAIN && config->steps != ANS_START_STORNVME)) {
+        ans_log(core, "ans: bad configuration: io_depth %u max_transfer %u sart_version %u steps %u",
+                config->io_depth, config->max_transfer, config->sart_version,
+                (unsigned)config->steps);
         return ANS_ERR_INVALID;
     }
     core->config = *config;
@@ -1294,7 +1305,7 @@ int ans_rw(struct ans_core *core, uint16_t tag, const struct ans_rw *rw)
     ns = ans_get_ns(core, rw->nsid);
     /* blocks past the namespace's end go to the controller, which answers 80h (stornvme) */
     if (!ns || !ns->usable || rw->blocks == 0 || rw->blocks > 0x10000 ||
-        (uint64_t)rw->blocks * ns->block_size > core->config.max_transfer) {
+        (uint64_t)rw->blocks * ns->block_size > core->info.max_transfer) {
         ans_log(core, "nvme: %s of %u blocks at %llu of namespace %u refused",
                 rw->write ? "write" : "read", rw->blocks, (unsigned long long)rw->lba, rw->nsid);
         return ANS_ERR_INVALID;

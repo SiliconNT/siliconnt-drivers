@@ -1720,6 +1720,7 @@ AnsFindAdapter(PVOID dev, PVOID context, PVOID bus, PCHAR argument,
 
     a->config.io_depth = ANS_IO_DEPTH;
     a->config.max_transfer = ANS_MAX_TRANSFER_BYTES;
+    a->config.steps = ANS_START_STORNVME; /* every start sends what stornvme's sends */
     fill_config(config);
 
     r = StorPortSetAdapterBusType(dev, ANS_BUS_TYPE_NVME);

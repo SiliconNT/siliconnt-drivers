@@ -79,13 +79,27 @@ enum ans_result {
     ANS_ERR_CRASHED = -10 /* the coprocessor crashed */
 };
 
+/*
+ * Which NVMe commands ans_start() sends beyond those every owner needs (identify the
+ * controller and each namespace, make the I/O queues). findings/0092 conclusion 7.
+ */
+enum ans_start_steps {
+    ANS_START_PLAIN = 0, /* only those: the firmware and the m1n1 test guest, as an ordinary
+                            UEFI NVMe driver brings a controller up */
+    ANS_START_STORNVME,  /* also what Windows's own NVMe driver, stornvme.sys, sends at every
+                            start: the Windows miniport */
+};
+
 /* What the environment tells the core. findings/0071 conclusions 19, 32. */
 struct ans_config {
     bool ioq_registers;    /* nvme-secure-bar: write 0x1200 and 0x1208 after the I/O queues are made */
     uint32_t sart_version; /* 0, 2, 3 or 4 */
     uint32_t io_depth;     /* I/O tags in flight at once, 1..ANS_MAX_IO_DEPTH */
     uint32_t max_transfer; /* the largest read or write in bytes, at most ANS_MAX_TRANSFER;
-                              checked against the controller's MDTS at start */
+                              checked against the controller's MDTS at start. 0: as much as
+                              the controller takes (its MDTS, at most ANS_MAX_TRANSFER);
+                              ans_info.max_transfer says how much that is */
+    enum ans_start_steps steps; /* 0 (a zeroed configuration): ANS_START_PLAIN */
 };
 
 /*
@@ -96,6 +110,8 @@ struct ans_info {
     uint64_t blocks;     /* namespace 1: number of blocks */
     uint32_t block_size; /* bytes per block, 512..4096 */
     uint32_t mdts_bytes; /* largest transfer the controller takes; 0 = no limit */
+    uint32_t max_transfer; /* the largest read or write ans_rw() takes, bytes: what ans_config
+                              says or, when that is 0, what the controller takes */
     char serial[21];
     char model[41];
     char firmware[9];

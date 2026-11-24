@@ -29,6 +29,7 @@ struct ans_env {
      */
     uint32_t halt_at_wait;
     uint32_t halt_at_alloc;
+    uint32_t cancel_at_wait; /* call ans_cancel_admin() from inside this wait (0: never) */
     uint32_t allocs;
 
     /* A broken environment whose ans_env_wait() always returns 0. */

@@ -4,25 +4,31 @@
  * Mac (ANS): the coprocessor and its mailbox, the SART, the RTKit protocol, the NVMe
  * queues and the reset through the power manager. It reaches the outside world only
  * through ans_env.h, so the same code runs in the Windows miniport, the m1n1 test
- * guest, the model test on the host and, later, the firmware. SiliconNT
- * findings/0071 conclusions 16-24 say why it is built this way.
+ * guest, the model test on the host and the firmware. SiliconNT findings/0071
+ * conclusions 16-24 say why it is built this way, findings/0090 conclusion 3 and
+ * findings/0092 what version 2 of the interface adds.
  *
- * The core never writes to the disk: the only NVMe commands it can send are the ones
- * on the whitelist in nvme.c (create and delete the I/O queues, identify, read).
+ * The core sends whatever NVMe command its caller wants; it checks only what the
+ * hardware needs (tags, memory described by PRPs, block ranges), not which command it
+ * is. Which commands may reach the disk is for the operating system to say.
  *
  * Use:
  *   - The caller allocates a struct ans_core, fills it with zeros once, and keeps it
  *     for as long as the device exists. Its contents are the core's own.
  *   - Only one call is inside the core at a time (the environment holds a lock).
  *   - ans_probe() (optional) checks that the controller was handed over stopped.
- *   - ans_start() brings the controller up; ans_get_info() then says what disk it has.
- *     ans_get_stats() counts what went wrong along the way.
- *   - ans_read() hands a read to the controller; the read completes in ans_isr().
+ *   - ans_start() brings the controller up; ans_get_info() then says what controller
+ *     it is and ans_get_ns() what namespaces it has. ans_get_stats() counts what went
+ *     wrong along the way.
+ *   - ans_rw(), ans_flush(), ans_deallocate() and ans_command() hand a command to the
+ *     controller; it completes in ans_isr(). ans_admin() runs an admin command and
+ *     waits for it.
  *   - ans_isr() is called from the interrupt handler, or in a loop by an environment
  *     that polls; ans_mbox_service() afterwards, outside the interrupt handler.
- *   - ans_stop() brings the controller down again for the next owner.
+ *   - ans_stop() brings the controller down again: for the next owner, or for another
+ *     ans_start().
  *   - ans_halt() stops the controller's DMA at once, without waiting; ans_stop() then
- *     gives back the memory.
+ *     gives back the memory. The controller cannot be started again in this boot.
  */
 
 #ifndef ANS_CORE_H
@@ -35,17 +41,26 @@
 #include "sart.h"
 
 /* The interface only grows; environments check this when they need something new. */
-#define ANS_CORE_API_VERSION 1
+#define ANS_CORE_API_VERSION 2
 
-#define ANS_MAX_IO_DEPTH 63               /* read tags 0..62 */
+/*
+ * Tags 0..61 at this interface. The controller sees them as 1..62: its two queues share
+ * one numbering, number 0 belongs to the admin queue and 62 is the highest Linux uses
+ * (findings/0090 conclusion 3). 63 commands at most are with the controller.
+ */
+#define ANS_MAX_IO_DEPTH 62
 #define ANS_MAX_TRANSFER (512u * 4096u)   /* one PRP list page, not chained */
+
+#define ANS_MAX_NAMESPACES 255 /* as Windows's own NVMe driver (findings/0090 conclusion 2) */
+#define ANS_MAX_RANGES 256     /* ranges of one ans_deallocate() */
+#define ANS_START_RETRIES 2    /* ans_start() tries at most this many times more */
 
 enum ans_state {
     ANS_OFF = 0,  /* stopped and handed back cleanly (or never started) */
     ANS_STARTING, /* inside ans_start() */
-    ANS_READY,    /* reads can be sent */
+    ANS_READY,    /* commands can be sent */
     ANS_STOPPING, /* inside ans_stop() */
-    ANS_FAILED,   /* stopped after an error, or not handed back cleanly; no more reads */
+    ANS_FAILED,   /* stopped after an error, or not handed back cleanly; no more commands */
     ANS_CRASHED,  /* the coprocessor crashed; only ans_stop() still does anything */
 };
 
@@ -58,8 +73,8 @@ enum ans_result {
     ANS_ERR_TIMEOUT = -4, /* the coprocessor or the controller did not answer in time */
     ANS_ERR_NOMEM = -5,   /* the environment could not allocate device memory */
     ANS_ERR_DEVICE = -6,  /* the coprocessor or the controller answered wrong */
-    ANS_ERR_DENIED = -7,  /* the NVMe command is not on the whitelist */
-    ANS_ERR_PRP = -8,     /* the read's memory cannot be described by PRPs */
+    ANS_ERR_DENIED = -7,  /* an NVMe command whose memory PRPs cannot describe (0xD8) */
+    ANS_ERR_PRP = -8,     /* the command's memory cannot be described by PRPs */
     ANS_ERR_BUSY = -9,    /* the tag is in flight already */
     ANS_ERR_CRASHED = -10 /* the coprocessor crashed */
 };
@@ -68,12 +83,15 @@ enum ans_result {
 struct ans_config {
     bool ioq_registers;    /* nvme-secure-bar: write 0x1200 and 0x1208 after the I/O queues are made */
     uint32_t sart_version; /* 0, 2, 3 or 4 */
-    uint32_t io_depth;     /* read tags in flight at once, 1..ANS_MAX_IO_DEPTH */
-    uint32_t max_transfer; /* the largest read in bytes, at most ANS_MAX_TRANSFER;
+    uint32_t io_depth;     /* I/O tags in flight at once, 1..ANS_MAX_IO_DEPTH */
+    uint32_t max_transfer; /* the largest read or write in bytes, at most ANS_MAX_TRANSFER;
                               checked against the controller's MDTS at start */
 };
 
-/* What ans_start() found out. The strings are ASCII, padded with spaces, ended by NUL. */
+/*
+ * What ans_start() found out. The strings are ASCII, padded with spaces, ended by NUL.
+ * From nn on: fields of the identify controller data, as the controller gives them.
+ */
 struct ans_info {
     uint64_t blocks;     /* namespace 1: number of blocks */
     uint32_t block_size; /* bytes per block, 512..4096 */
@@ -81,6 +99,44 @@ struct ans_info {
     char serial[21];
     char model[41];
     char firmware[9];
+    uint32_t nn;      /* highest namespace number */
+    uint32_t version; /* VER, 0 on the Apple controllers seen */
+    uint32_t vs;      /* the version register (VS, offset 8 of the NVMe registers) */
+    uint32_t sanicap;
+    uint16_t vid;
+    uint16_t ssvid;
+    uint16_t oacs;    /* optional admin commands */
+    uint16_t oncs;    /* optional NVM commands; bit 2: ans_deallocate() works */
+    uint16_t wctemp;  /* warning and critical temperature, kelvin; 0 not reported */
+    uint16_t cctemp;
+    uint8_t vwc;      /* bit 0: there is a volatile write cache */
+    uint8_t frmw;     /* firmware slots */
+    uint8_t lpa;
+    uint8_t fna;
+    uint8_t npss;
+    uint8_t fwug;     /* firmware update granularity, 4 KiB units; 0xff: no restriction */
+    bool wc_saveable; /* the controller said the volatile write cache feature can be saved,
+                         asked as stornvme asks (ans_start()); false when not asked */
+};
+
+/* One namespace, as ans_start() identified it. */
+struct ans_ns {
+    uint64_t blocks;     /* NSZE; 0: no such namespace, or an inactive one */
+    uint32_t block_size; /* bytes per block */
+    bool usable;         /* the core can read and write it: 512 to 4096 bytes per block, no
+                            metadata, no end-to-end protection */
+    uint8_t nsfeat;
+    uint8_t lbaf;        /* the LBA format in use (FLBAS bits 0-3) */
+    uint8_t dps;         /* protection type, bits 0-2 */
+    uint8_t rescap;
+    uint16_t metadata;   /* bytes of metadata per block */
+    uint16_t npwg, npwa; /* preferred write granularity and alignment, blocks - 1 */
+    uint16_t npdg, npda; /* preferred deallocate granularity and alignment, blocks - 1 */
+    uint16_t nows;       /* optimal write size, blocks - 1 */
+    uint16_t nvmsetid;   /* NVM set the namespace is in */
+    uint16_t endgid;     /* endurance group the namespace is in */
+    uint8_t nguid[16];
+    uint8_t eui64[8];
 };
 
 /*
@@ -100,17 +156,46 @@ struct ans_stats {
     uint32_t stray_completions;  /* completions for a tag that was not in flight */
 };
 
-/* A physically contiguous piece of the memory a read goes to, in device addresses. */
+/*
+ * A physically contiguous piece of a command's memory, in device addresses. The first
+ * piece may start at any multiple of 4; every other one starts on a 4 KiB boundary and
+ * every one but the last ends on one (the rules of NVMe PRPs).
+ */
 struct ans_segment {
     uint64_t addr;
     uint32_t len;
 };
 
+/* A read or a write of one namespace. */
+struct ans_rw {
+    bool write;
+    bool fua; /* force unit access: a write is on the medium, a read comes from it */
+    uint32_t nsid;
+    uint64_t lba; /* block number of the namespace */
+    uint32_t blocks;
+    const struct ans_segment *segs;
+    uint32_t nsegs;
+};
+
+/* Blocks a namespace no longer needs. */
+struct ans_range {
+    uint64_t lba;
+    uint32_t blocks;
+};
+
 /*
- * Called from ans_isr() for every read that completed. status is 0 for success,
+ * Called from ans_isr() for every I/O command that completed. status is 0 for success,
  * otherwise the NVMe status field of the completion (bits 0-7 code, 8-10 type).
  */
 typedef void ans_done_fn(void *ctx, uint16_t tag, int status);
+
+/* How a command ended. */
+struct ans_completion {
+    int status;       /* as for ans_done_fn */
+    uint32_t result;  /* dword 0 of the completion */
+    uint32_t result1; /* dword 1 */
+    uint8_t phase;    /* the phase tag, dword 3 bit 16 */
+};
 
 /* How far the hardware is up; the steps of ans_start() in order. */
 enum ans_hw {
@@ -127,9 +212,14 @@ struct ans_core {
     enum ans_state state;
     enum ans_hw hw;
     uint32_t halts; /* ans_halt() calls; a wait that sees it change gives up */
+    uint32_t admin_cancels; /* ans_cancel_admin() calls; an ans_admin() that sees it change
+                               gives up */
+    bool no_restart; /* the coprocessor was stopped while it was running: it does not start
+                        again in this boot (R47) */
     struct ans_env *env;
     struct ans_config config;
     struct ans_info info;
+    struct ans_ns ns[ANS_MAX_NAMESPACES]; /* by namespace number, from 1 */
     struct ans_stats stats;
     struct ans_asc asc;
     struct ans_sart sart;
@@ -138,23 +228,60 @@ struct ans_core {
 };
 
 /*
- * ans_start() and ans_stop() wait, and are the only calls that allocate or free device
- * memory or call ans_env_wait(). The others never wait, allocate or free, and may be
- * called with the environment's lock held at any IRQL: ans_probe(), ans_halt(),
- * ans_read(), ans_isr(), ans_mbox_service() and the three ans_get_*().
+ * ans_start(), ans_stop() and ans_admin() wait, and are the only calls that call
+ * ans_env_wait(); the first two are the only ones that allocate or free device memory.
+ * The others never wait, allocate or free, and may be called with the environment's lock
+ * held at any IRQL.
  *
  * ans_start() fails without touching anything when the RUN bit is set already (the
- * controller is not taken over) or the configuration is wrong; the state stays
- * ANS_OFF. Once it has begun, a failure brings the controller down again and leaves
- * ANS_FAILED (or ANS_CRASHED): it is not tried again.
+ * controller is not taken over), the configuration is wrong, or the coprocessor was
+ * stopped in this boot without being put to sleep first. Once it has begun, a failure
+ * that another try may cure (the coprocessor or the controller did not answer) brings
+ * the controller down again (RUN cleared, then the reset) and is tried again, at most
+ * ANS_START_RETRIES times. When that does not help either, the controller is down and the
+ * state is ANS_FAILED (or ANS_CRASHED). From ANS_FAILED the caller may start again.
  *
- * ans_stop() and ans_halt() never call done for reads still in flight; the caller
- * completes those itself (Storport has none in flight when it stops the adapter).
+ * ans_stop() brings the controller down the normal way: queues deleted, NVMe shutdown (the
+ * volatile cache reaches the medium), CC.EN off, the coprocessor asleep, RUN off, the
+ * reset. A step that fails does not keep the later ones from being taken, so a controller
+ * that answers no more NVMe commands can still be started again as long as its coprocessor
+ * went to sleep. ans_start() afterwards works; that is how a controller is recovered.
  *
- * After ans_mbox_service() the caller looks at ans_get_state(): ANS_CRASHED or
- * ANS_FAILED means the core has stopped the controller on the spot (as ans_halt()
- * does) and no read in flight will complete; the caller completes them as failed.
- * After a crash the core never touches the NVMe registers again.
+ * ans_stop() and ans_halt() never call done for commands still in flight; the caller
+ * completes those itself.
+ *
+ * After ans_mbox_service(), ans_admin() or a refused command the caller looks at
+ * ans_get_state():
+ *   ANS_CRASHED  the coprocessor crashed; the core has stopped the controller on the spot
+ *                (as ans_halt() does) and no command in flight will complete: the caller
+ *                completes them as failed. It cannot be started again in this boot. After
+ *                a crash the core never touches the NVMe registers again.
+ *   ANS_FAILED   the conversation with the coprocessor failed. The core takes no more
+ *                commands but leaves the controller running: commands in flight may still
+ *                complete, and their memory is still the controller's. The caller brings
+ *                it down with ans_stop() (the coprocessor goes to sleep first), completes
+ *                what is left in flight, and may start it again.
+ *
+ * ans_rw(), ans_flush(), ans_deallocate(), ans_command(): tag is 0..io_depth-1, not in
+ * flight. On ANS_OK the command is with the controller and done is called for it once;
+ * otherwise it is not and done is not.
+ *
+ *   ans_flush()       makes what the namespace's volatile cache holds reach the medium;
+ *                     nsid 0xffffffff means every namespace
+ *   ans_deallocate()  tells the namespace which blocks are no longer needed (TRIM)
+ *   ans_command()     any command for the I/O queue; opcode, flags, nsid and cdw10-15 of
+ *                     cmd are used, its memory is what segs says (nsegs 0: none)
+ *   ans_read()        a read of namespace 1 (version 1 of the interface)
+ *
+ * ans_admin() runs any admin command and waits for it, at most timeout_us; one at a time,
+ * only a caller that may wait, and never while ans_stop() runs or the other way round (both
+ * use the admin queue). While it waits, ans_isr() and the I/O calls go on.
+ * ANS_OK: *cqe says how it ended. Otherwise it did not end: after ANS_ERR_TIMEOUT or
+ * ANS_ERR_STATE the controller may still have it, and no further admin command is sent
+ * until the controller was brought down and up again. ans_cancel_admin() makes a waiting
+ * ans_admin() give up (ANS_ERR_STATE).
+ *
+ * ans_completion_read(), only from inside done: that command's completion.
  */
 int ans_probe(struct ans_core *core, struct ans_env *env);
 int ans_start(struct ans_core *core, struct ans_env *env, const struct ans_config *config);
@@ -162,11 +289,26 @@ void ans_stop(struct ans_core *core);
 void ans_halt(struct ans_core *core);
 int ans_read(struct ans_core *core, uint16_t tag, uint64_t lba, uint32_t blocks,
              const struct ans_segment *segs, uint32_t nsegs);
+int ans_rw(struct ans_core *core, uint16_t tag, const struct ans_rw *rw);
+int ans_flush(struct ans_core *core, uint16_t tag, uint32_t nsid);
+int ans_deallocate(struct ans_core *core, uint16_t tag, uint32_t nsid,
+                   const struct ans_range *ranges, uint32_t nranges);
+int ans_command(struct ans_core *core, uint16_t tag, const struct ans_nvme_cmd *cmd,
+                const struct ans_segment *segs, uint32_t nsegs);
+int ans_admin(struct ans_core *core, const struct ans_nvme_cmd *cmd,
+              const struct ans_segment *segs, uint32_t nsegs, uint32_t timeout_us,
+              struct ans_completion *cqe);
+void ans_cancel_admin(struct ans_core *core);
+void ans_completion_read(struct ans_core *core, int status, struct ans_completion *cqe);
 bool ans_isr(struct ans_core *core, ans_done_fn *done, void *ctx);
 void ans_mbox_service(struct ans_core *core);
 
 enum ans_state ans_get_state(const struct ans_core *core);
 const struct ans_info *ans_get_info(const struct ans_core *core);
+/* Namespace nsid (1..info->nn) if the controller has it and it has blocks, else NULL. */
+const struct ans_ns *ans_get_ns(const struct ans_core *core, uint32_t nsid);
 const struct ans_stats *ans_get_stats(const struct ans_core *core);
+/* Whether ans_start() may be called now (off, or failed and stopped, and startable). */
+bool ans_can_start(const struct ans_core *core);
 
 #endif

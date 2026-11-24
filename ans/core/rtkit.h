@@ -42,6 +42,7 @@ struct rtkit_buffer {
 
 struct ans_rtkit {
     enum rtkit_phase phase;
+    bool booted; /* reached RTKIT_RUNNING since it was started */
     uint32_t iop_power;
     uint32_t ap_power;
     uint32_t endpoints; /* system endpoints (0..31) in the endpoint map */

@@ -81,6 +81,7 @@ void ans_rtkit_init(struct ans_core *core)
     struct ans_rtkit *rtk = &core->rtkit;
 
     rtk->phase = RTKIT_OFF;
+    rtk->booted = false;
     rtk->iop_power = RTKIT_POWER_OFF;
     rtk->ap_power = RTKIT_POWER_OFF;
     rtk->endpoints = 0;
@@ -270,15 +271,17 @@ bool ans_rtkit_boot(struct ans_core *core)
 
 /*
  * Starts putting the coprocessor to sleep. AP power must always go to QUIESCED
- * first, otherwise rebooting doesn't work.
+ * first, otherwise rebooting doesn't work. Also tried when the conversation failed after
+ * the coprocessor was up: if it still goes to sleep it can be started again.
  */
 bool ans_rtkit_sleep(struct ans_core *core)
 {
     struct ans_rtkit *rtk = &core->rtkit;
 
-    if (rtk->phase != RTKIT_RUNNING)
+    if (!rtk->booted || (rtk->phase != RTKIT_RUNNING && rtk->phase != RTKIT_FAILED))
         return false;
 
+    core->asc.lost = false;
     rtk->phase = RTKIT_WAIT_QUIESCED;
     if (!rtkit_send(core, RTKIT_EP_MGMT,
                     FIELD_PREP(MGMT_TYPE, MGMT_MSG_AP_PWR_STATE) |
@@ -419,6 +422,7 @@ static void rtkit_handle_mgmt(struct ans_core *core, const struct asc_message *m
                     return;
                 }
                 rtk->phase = RTKIT_RUNNING;
+                rtk->booted = true;
             } else if (rtk->phase == RTKIT_WAIT_SLEEP && rtk->iop_power == RTKIT_POWER_SLEEP) {
                 rtk->phase = RTKIT_ASLEEP;
             }

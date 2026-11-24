@@ -96,6 +96,10 @@ static void env_lock_given_up(struct ans_env *env, bool waiting)
         ans_isr(env->core, env->done, env->done_ctx);
         ans_mbox_service(env->core);
     }
+    if (waiting && env->cancel_at_wait && env->waits == env->cancel_at_wait) {
+        env->cancel_at_wait = 0;
+        ans_cancel_admin(env->core);
+    }
     if (waiting && env->halt_at_wait && env->waits == env->halt_at_wait) {
         env->halt_at_wait = 0;
         ans_halt(env->core); /* ScsiStopAdapter: DIRQL, lock held */

@@ -10,7 +10,8 @@
       1. Builds the model test (ans\core\test) as an x64 console program with the
          EWDK's MSVC, warnings as errors and AddressSanitizer, and runs it.
       2. Builds the host test (ans\test) the same way and runs it: the miniport's SCSI
-         layer, _DSD parser and log formatter (ans\scsi.c, dsd.c, format.c).
+         layer, protocol requests, resource filter, _DSD parser and log formatter
+         (ans\scsi.c, protocol.c, resfilter.c, dsd.c, format.c).
       3. Builds ans\core\ans_core.vcxproj: the core as a static library with the
          miniport's toolset and options (Release|ARM64, kernel mode, /W4 /WX).
     Stops at the first failure. Nothing else is installed or used.
@@ -68,7 +69,7 @@ echo === model test (x64, AddressSanitizer)
 cl /nologo /std:c11 /W4 /WX /O1 /Zi /fsanitize=address /I"$core" /Fo"$obj\\" /Fd"$obj\\" /Fe"$exe" "$core\*.c" "$core\test\*.c" >"$obj\cl.log" || (type "$obj\cl.log" & exit /b 1)
 "$exe" || exit /b 1
 echo === host test of the miniport's SCSI layer, _DSD parser and formatter (x64, AddressSanitizer)
-cl /nologo /std:c11 /W4 /WX /O1 /Zi /fsanitize=address /I"$ans" /Fo"$hobj\\" /Fd"$hobj\\" /Fe"$hexe" "$ans\scsi.c" "$ans\dsd.c" "$ans\format.c" "$ans\test\host_test.c" >"$hobj\cl.log" || (type "$hobj\cl.log" & exit /b 1)
+cl /nologo /std:c11 /W4 /WX /O1 /Zi /fsanitize=address /I"$ans" /Fo"$hobj\\" /Fd"$hobj\\" /Fe"$hexe" "$ans\scsi.c" "$ans\protocol.c" "$ans\resfilter.c" "$ans\dsd.c" "$ans\format.c" "$ans\test\host_test.c" >"$hobj\cl.log" || (type "$hobj\cl.log" & exit /b 1)
 "$hexe" || exit /b 1
 echo === the core as ARM64 kernel code
 msbuild "$core\ans_core.vcxproj" /nologo /m:1 /v:minimal "/p:Configuration=Release" "/p:Platform=ARM64" "/p:OutDir=$km\bin\\" "/p:IntDir=$km\obj\\" "/flp:LogFile=$km\msbuild.log;Verbosity=normal"

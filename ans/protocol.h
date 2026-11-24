@@ -57,6 +57,9 @@ void ans_proto_ioctl(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *ns, 
 void ans_proto_command(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *ns, uint32_t nsid,
                        bool adapter, uint8_t *buf, uint32_t len, struct ans_proto_reply *reply);
 
+/* A firmware took effect by a reset that did not bring the controller up again. */
+void ans_proto_reset_failed(uint8_t *buf, uint32_t len);
+
 /*
  * reply->cmd ended (cqe, with data: its bytes) or could not be run (cqe NULL). Turns reply
  * into the answer, or into the next command. The same arguments as the call that started.

@@ -5,8 +5,9 @@
  * formatter (format.c). Built and run by ../../test.ps1.
  *
  * The SCSI layer and the NVMe requests are held to what stornvme.sys 10.0.26300.9457
- * answers (SiliconNT findings/0092 and the reverse engineering behind it; the comments
- * name stornvme's functions by address, as scsi.c and protocol.c do). The controller is
+ * answers (SiliconNT findings/0092 and the reverse engineering behind it: the report of
+ * p0014-g3 and RE-B, RE-C and RE-D of p0014-g8; the comments name those and stornvme's
+ * functions by address, as scsi.c and protocol.c do). The controller is
  * the Apple M4's as identified, with a made-up serial number. Every one of the 256
  * opcodes is executed with every kind of buffer, and every reply must be one the
  * miniport can act on.
@@ -209,6 +210,7 @@ static const uint8_t g_luns[NLUNS] = {0, 1, 2};
 static struct ans_info g_info;
 static struct ans_ns g_ns[NLUNS];
 static struct ans_scsi_ctrl g_ctrl;
+static struct ans_scsi_state g_state;
 static struct ans_range g_ranges[ANS_MAX_RANGES];
 
 /*
@@ -250,6 +252,10 @@ static void fixture(void)
     g_ctrl.temp_threshold = 0xffff;
     g_ctrl.nluns = NLUNS;
     g_ctrl.luns = g_luns;
+    /* as after a start: the unit started, no MODE SELECT yet */
+    memset(&g_state, 0, sizeof(g_state));
+    g_state.unit_started = true;
+    g_ctrl.state = &g_state;
 }
 
 /* One that has everything the M4 lacks, for the sweeps. */
@@ -275,6 +281,12 @@ static void fixture_rich(void)
     memcpy(g_ns[1].eui64, eui, sizeof(eui));
     g_ns[2].block_size = 512;
     g_ctrl.temp_threshold = 350;
+    g_info.npss = 4;
+    g_info.dmrl = 4;
+    g_info.dmsl = 0x123456789ull;
+    g_info.cap = 1ull << 36; /* CAP.NSSRS */
+    g_ns[0].rescap = 0x7f;
+    g_state.unit_stops = NLUNS - 1; /* the next STOP UNIT stops the controller */
 }
 
 /* ------------------------------------------------------------------------------- */
@@ -336,11 +348,17 @@ static bool refused(const struct ans_scsi_reply *r, uint8_t srb, uint8_t asc)
     return failed(r, srb, ANS_SENSE_ILLEGAL_REQUEST, asc, 0);
 }
 
+/* An SRB status and nothing else: no SCSI status, no sense, no transfer length */
+static bool plain(const struct ans_scsi_reply *r, uint8_t srb)
+{
+    return r->action == ANS_SCSI_COMPLETE && r->srb_status == srb &&
+           r->status == ANS_SCSI_GOOD && !r->sense && !r->set_length;
+}
+
 /* SRB_STATUS_ERROR and nothing else: an admin command that could not be run */
 static bool bare_error(const struct ans_scsi_reply *r)
 {
-    return r->action == ANS_SCSI_COMPLETE && r->srb_status == ANS_SRB_ERROR &&
-           r->status == ANS_SCSI_GOOD && !r->sense;
+    return plain(r, ANS_SRB_ERROR);
 }
 
 static bool admin_is(const struct ans_scsi_reply *r, uint8_t opcode, uint32_t nsid,
@@ -400,7 +418,8 @@ static const struct map_row g_map[] = {
     {0x019, 0x04, 0x02, 0x5, 0x2a, 0x00}, {0x01b, 0x04, 0x22, 0xb, 0x00, 0x00},
     {0x01c, 0x04, 0x02, 0x4, 0x00, 0x00}, {0x01d, 0x18, 0x02, 0x2, 0x04, 0x04},
     {0x023, 0x17, 0x02, 0x5, 0x20, 0x02}, {0x080, 0x04, 0x02, 0x5, 0x21, 0x00},
-    {0x082, 0x04, 0x02, 0x2, 0x04, 0x00}, {0x083, 0x04, 0x18, 0x0, 0x00, 0x00},
+    {0x082, 0x04, 0x02, 0x2, 0x04, 0x01}, /* ASCQ 00 with DNR (RE-D 2.4) */
+    {0x083, 0x04, 0x18, 0x0, 0x00, 0x00}, /* with that sense (RE-D 2.4) */
     {0x101, 0x04, 0x02, 0x5, 0x26, 0x00}, {0x106, 0x04, 0x02, 0x5, 0x24, 0x00},
     {0x108, 0x04, 0x02, 0x5, 0x24, 0x00}, {0x109, 0x04, 0x02, 0x5, 0x24, 0x00},
     {0x10c, 0x04, 0x02, 0x5, 0x24, 0x00}, {0x10d, 0x04, 0x02, 0x5, 0x24, 0x00},
@@ -422,12 +441,13 @@ static const struct map_row g_map[] = {
     {0x280, 0x04, 0x02, 0x3, 0x03, 0x00}, {0x281, 0x04, 0x02, 0x3, 0x11, 0x00},
     {0x282, 0x04, 0x02, 0x3, 0x10, 0x01}, {0x283, 0x04, 0x02, 0x3, 0x10, 0x02},
     {0x284, 0x04, 0x02, 0x3, 0x10, 0x03}, {0x285, 0x04, 0x02, 0xe, 0x1d, 0x00},
-    {0x286, 0x04, 0x02, 0x7, 0x20, 0x09}, /* SRB 04 or 17 in stornvme: both taken */
+    {0x286, 0x04, 0x02, 0x7, 0x20, 0x09}, /* 04 for an SRB (RE-D 2.4) */
 };
 
 static void test_scsi_nvme_error(void)
 {
-    static const uint32_t extra[3] = {0, 0x2000, 0x4000}; /* More, DNR: not looked at */
+    /* CRD, More, DNR: not looked at, success is SCT 0 and SC 0 (0xc3fc); but DNR with 0/82 */
+    static const uint32_t extra[5] = {0, 0x1800, 0x2000, 0x4000, 0x7800};
 
     for (uint32_t s = 0; s < 0x800; s++) {
         struct map_row want;
@@ -439,19 +459,18 @@ static void test_scsi_nvme_error(void)
         for (size_t i = 0; i < sizeof(g_map) / sizeof(g_map[0]); i++)
             if ((uint32_t)g_map[i].status == s)
                 want = g_map[i];
-        for (uint32_t e = 0; e < 3; e++) {
+        for (uint32_t e = 0; e < 5; e++) {
             struct ans_scsi_reply r;
-            bool sense = want.scsi == 0x02 || want.scsi == 0x40 || want.scsi == 0x22;
+            bool sense = want.scsi != 0;
+            uint8_t ascq = (uint8_t)(s == 0x082 && (extra[e] & 0x4000) ? 0 : want.ascq);
             bool ok;
 
-            if (s == 0 && e)
-                continue;
+            CHECK(ans_nvme_ok((int)(s | extra[e])) == (s == 0));
             memset(&r, 0xa5, sizeof(r));
             ans_scsi_nvme_error((int)(s | extra[e]), &r);
-            ok = r.action == ANS_SCSI_COMPLETE &&
-                 (r.srb_status == want.srb || (s == 0x286 && r.srb_status == 0x17)) &&
+            ok = r.action == ANS_SCSI_COMPLETE && r.srb_status == want.srb &&
                  r.status == want.scsi && r.sense == sense &&
-                 (!sense || (r.sense_key == want.key && r.asc == want.asc && r.ascq == want.ascq));
+                 (!sense || (r.sense_key == want.key && r.asc == want.asc && r.ascq == ascq));
             g_checks++;
             if (!ok) {
                 g_failures++;
@@ -492,6 +511,15 @@ static void test_scsi_sense(void)
     ans_scsi_nvme_error(0x005, &r);
     for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++)
         CHECK(sense_image(&r, sizes[i]));
+    /* a reservation conflict's: key, ASC and ASCQ 0 */
+    memset(&r, 0, sizeof(r));
+    ans_scsi_nvme_error(0x083, &r);
+    CHECK(r.sense && sense_image(&r, 18) && sense_image(&r, 32));
+    /* a failure without sense */
+    memset(&r, 0, sizeof(r));
+    ans_scsi_fail(&r, ANS_SRB_INVALID_REQUEST, ANS_SENSE_ILLEGAL_REQUEST, 0x24, 0);
+    ans_scsi_plain_fail(&r, ANS_SRB_BAD_SRB_BLOCK_LENGTH);
+    CHECK(plain(&r, ANS_SRB_BAD_SRB_BLOCK_LENGTH));
 
     /* temperatures as Windows reports them (stornvme 0x1c0f8): 0 is "not reported" */
     CHECK((uint16_t)ans_kelvin_to_celsius(0) == 0x8000);
@@ -547,6 +575,23 @@ static void check_vpd83(uint32_t l, const uint8_t *designator, uint32_t n)
     free(b);
 }
 
+/* Standard INQUIRY's PRODUCT REVISION with firmware revision fr. */
+static bool revision_is(const char *fr, const char *want)
+{
+    struct ans_scsi_reply r;
+    uint8_t *b = mem(0x3c, 0xee);
+    bool ok;
+
+    fixture();
+    memset(g_info.firmware, 0, sizeof(g_info.firmware));
+    memcpy(g_info.firmware, fr, strlen(fr));
+    inquiry(0, 0, 0, b, 0x3c, &r);
+    ok = good_len(&r, 0x3c) && memcmp(b + 32, want, 4) == 0 && all_are(b + 36, 24, 0);
+    free(b);
+    fixture();
+    return ok;
+}
+
 static void test_scsi_inquiry(void)
 {
     static const uint8_t eui[8] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77};
@@ -569,7 +614,7 @@ static void test_scsi_inquiry(void)
     want[7] = 0x02;
     memcpy(want + 8, "NVMe    ", 8);
     memcpy(want + 16, "APPLE SSD AP0512", 16);
-    memcpy(want + 32, "2000", 4);
+    memcpy(want + 32, ".1.0", 4); /* the last four characters of "2000.1.0" */
     for (uint32_t l = 0; l < NLUNS; l++) {
         b = mem(255, 0xee);
         inquiry(l, 0, 0, b, 255, &r);
@@ -617,6 +662,14 @@ static void test_scsi_inquiry(void)
     CHECK(good_len(&r, 0x3c) && b[5] == 1 && b[58] == 0xff && b[59] == 0xc0);
     free(b);
     fixture();
+
+    /* the revision: the last 4 printable characters, no spaces (0x1cb10, RE-C 1.4) */
+    CHECK(revision_is("241.40.4", "40.4")); /* the M4's */
+    CHECK(revision_is("1234    ", "1234") && revision_is("12345", "2345"));
+    CHECK(revision_is("AB      ", "AB  ") && revision_is("", "    ") &&
+          revision_is("        ", "    "));
+    CHECK(revision_is("A B C DE", "BCDE") && revision_is("  X Y  Z", "XYZ "));
+    CHECK(revision_is("12\x01" "3\x7f" "4", "1234") && revision_is("~!12\x1f", "~!12"));
 
     /* VPD 00h; EVPD zeroes the whole buffer first */
     b = mem(255, 0xee);
@@ -697,6 +750,36 @@ static void test_scsi_inquiry(void)
     CHECK(good_nolen(&r) && all_are(b + 20, 16, 0) && bget32(b + 12) == 32);
     free(b);
     fixture();
+    /*
+     * The limits of identify CNS 06h (RE-C 1.4): DMRL, and DMSL clamped to 32 bits. DMRL
+     * alone says that the controller deallocates (0x8978).
+     */
+    g_info.dmrl = 16;
+    g_info.dmsl = 0x00123456;
+    b = mem(0x40, 0xee);
+    inquiry(0, 1, 0xb0, b, 0x40, &r);
+    CHECK(good_nolen(&r) && bget32(b + 20) == 0x00123456 && bget32(b + 24) == 16);
+    g_info.dmsl = 0xffffffffull;
+    inquiry(0, 1, 0xb0, b, 0x40, &r);
+    CHECK(bget32(b + 20) == 0xffffffffu);
+    g_info.dmsl = 0x100000001ull;
+    inquiry(0, 1, 0xb0, b, 0x40, &r);
+    CHECK(bget32(b + 20) == 0xffffffffu);
+    g_info.dmsl = 0;
+    inquiry(0, 1, 0xb0, b, 0x40, &r);
+    CHECK(bget32(b + 20) == 0x01000000 && bget32(b + 24) == 16);
+    g_info.oncs = 0;
+    inquiry(0, 1, 0xb0, b, 0x40, &r);
+    CHECK(bget32(b + 20) == 0x01000000 && bget32(b + 24) == 16);
+    g_info.dmrl = 0;
+    g_info.dmsl = 0x00123456;
+    inquiry(0, 1, 0xb0, b, 0x40, &r);
+    CHECK(good_nolen(&r) && all_are(b + 20, 16, 0));
+    g_info.oncs = 4;
+    inquiry(0, 1, 0xb0, b, 0x40, &r);
+    CHECK(bget32(b + 20) == 0x00123456 && bget32(b + 24) == 256);
+    free(b);
+    fixture();
     /* MDTS capped at 2 MiB; 512-byte blocks */
     g_info.mdts_bytes = 0;
     g_ctrl.max_transfer = 4u << 20;
@@ -737,6 +820,9 @@ static void test_scsi_inquiry(void)
     g_ns[0].nsfeat = 0;
     inquiry(0, 1, 0xb2, b, 8, &r);
     CHECK(good_len(&r, 8) && b[5] == 0 && b[6] == 0);
+    g_info.dmrl = 1;
+    inquiry(0, 1, 0xb2, b, 8, &r);
+    CHECK(good_len(&r, 8) && b[5] == 0x80 && b[6] == 1);
     free(b);
     fixture();
     b = mem(7, 0xee);
@@ -919,40 +1005,52 @@ static void report_luns(const struct ans_ns *ns, uint32_t nsid, uint8_t *b, uint
 
 static void test_scsi_report_luns(void)
 {
-    static const uint8_t want[32] = {0, 0, 0, 0x18, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                                     0, 1, 0, 0,    0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0};
+    uint8_t want[32] = {0, 0, 0, 0x18, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                        0, 1, 0, 0,    0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0};
     static const uint8_t gap_luns[2] = {0, 2};
     struct ans_scsi_reply r;
     uint8_t *b;
 
     fixture();
+    /* the transfer length is never written, bytes 4-7 neither (RE-C 1.6) */
+    memset(want + 4, 0xee, 4);
     b = mem(32, 0xee);
     report_luns(&g_ns[0], 1, b, 32, &r);
-    CHECK(good_len(&r, 32) && memcmp(b, want, 32) == 0);
+    CHECK(good_nolen(&r) && memcmp(b, want, 32) == 0);
     free(b);
     b = mem(64, 0xee);
     report_luns(&g_ns[2], 3, b, 64, &r);
-    CHECK(good_len(&r, 32) && memcmp(b, want, 32) == 0 && all_are(b + 32, 32, 0xee));
+    CHECK(good_nolen(&r) && memcmp(b, want, 32) == 0 && all_are(b + 32, 32, 0xee));
     free(b);
     /* a LUN without a namespace answers it too */
     b = mem(32, 0xee);
     report_luns(NULL, 4, b, 32, &r);
-    CHECK(good_len(&r, 32) && memcmp(b, want, 32) == 0);
+    CHECK(good_nolen(&r) && memcmp(b, want, 32) == 0);
     free(b);
     /* too small: DATA_OVERRUN with the list length only, for Storport to ask again */
     b = mem(31, 0xee);
     report_luns(&g_ns[0], 1, b, 31, &r);
-    CHECK(r.action == ANS_SCSI_COMPLETE && r.srb_status == ANS_SRB_DATA_OVERRUN &&
-          r.status == ANS_SCSI_GOOD && !r.sense && r.set_length && r.length == 8 &&
-          memcmp(b, want, 8) == 0 && all_are(b + 8, 23, 0xee));
+    CHECK(plain(&r, ANS_SRB_DATA_OVERRUN) && memcmp(b, want, 4) == 0 && all_are(b + 4, 27, 0xee));
     free(b);
     b = mem(4, 0xee);
     report_luns(&g_ns[0], 1, b, 4, &r);
-    CHECK(r.srb_status == ANS_SRB_DATA_OVERRUN && r.set_length && r.length == 4 &&
-          memcmp(b, want, 4) == 0);
+    CHECK(plain(&r, ANS_SRB_DATA_OVERRUN) && memcmp(b, want, 4) == 0);
+    free(b);
+    b = mem(3, 0xee); /* no room for it */
+    report_luns(&g_ns[0], 1, b, 3, &r);
+    CHECK(plain(&r, ANS_SRB_DATA_OVERRUN) && all_are(b, 3, 0xee));
     free(b);
     report_luns(&g_ns[0], 1, NULL, 0, &r);
-    CHECK(r.srb_status == ANS_SRB_DATA_OVERRUN && r.set_length && r.length == 0 && !r.sense);
+    CHECK(plain(&r, ANS_SRB_DATA_OVERRUN));
+
+    /* the unit of LUN 1 was removed: its place is left alone, the list is as long (0x1e460) */
+    g_state.hidden[0] = 1u << 1;
+    b = mem(32, 0xee);
+    report_luns(&g_ns[0], 1, b, 32, &r);
+    CHECK(good_nolen(&r) && memcmp(b, want, 16) == 0 && all_are(b + 16, 8, 0xee) &&
+          memcmp(b + 24, want + 24, 8) == 0);
+    free(b);
+    g_state.hidden[0] = 0;
 
     /* stornvme lists 8 bytes per NSID up to the last one, an entry where its namespace is */
     g_ctrl.nluns = 2;
@@ -963,6 +1061,14 @@ static void test_scsi_report_luns(void)
     DIFF(bget32(b) == 24 && b[8 + 16 + 1] == 2,
          "REPORT LUNS with namespace 2 missing: stornvme's list is 24 bytes, LUN 2 in the "
          "third entry (0x22cb8); the code packs 16");
+    free(b);
+    /* the place of the one that is missing is not written */
+    b = mem(32, 0xee);
+    report_luns(&g_ns[0], 1, b, 32, &r);
+    CHECK(good_nolen(&r) && bget32(b) == 24 && all_are(b + 4, 4, 0xee) && all_are(b + 8, 8, 0) &&
+          all_are(b + 16, 8, 0xee) && b[24] == 0 && b[25] == 2 && all_are(b + 26, 6, 0));
+    report_luns(&g_ns[0], 1, b, 31, &r);
+    CHECK(plain(&r, ANS_SRB_DATA_OVERRUN));
     free(b);
     fixture();
 }
@@ -1078,10 +1184,21 @@ static void test_scsi_read_write(void)
     n = rw_cdb(cdb, 0x88, 0x100000010ull, 1, false);
     lun(0, cdb, n, D_IN, NULL, 4096, &r);
     CHECK(is_rw(&r, ANS_SCSI_READ, 0x100000010ull, 1, false));
-    /* a 16-byte opcode in a 10-byte CDB: stornvme does not look at the CDB's length */
-    rw_cdb(cdb, 0x88, 1, 1, false);
+    /* the CDB's length, not the opcode, says how wide the LBA is (RE-C 1.1, 1.5) */
+    rw_cdb(cdb, 0x88, 0x1122334455667788ull, 1, false);
     lun(0, cdb, 10, D_IN, NULL, 4096, &r);
-    CHECK(is_rw(&r, ANS_SCSI_READ, 1, 1, false));
+    CHECK(is_rw(&r, ANS_SCSI_READ, 0x11223344, 1, false));
+    lun(0, cdb, 12, D_IN, NULL, 4096, &r);
+    CHECK(is_rw(&r, ANS_SCSI_READ, 0x11223344, 1, false));
+    cdb[0] = 0x28;
+    lun(0, cdb, 16, D_IN, NULL, 4096, &r);
+    CHECK(is_rw(&r, ANS_SCSI_READ, 0x1122334455667788ull, 1, false));
+    cdb[0] = 0x2a;
+    lun(0, cdb, 16, D_OUT, NULL, 4096, &r);
+    CHECK(is_rw(&r, ANS_SCSI_WRITE, 0x1122334455667788ull, 1, false));
+    cdb[0] = 0x8a;
+    lun(0, cdb, 10, D_OUT, NULL, 4096, &r);
+    CHECK(is_rw(&r, ANS_SCSI_WRITE, 0x11223344, 1, false));
     /* 512-byte blocks */
     g_ns[2].block_size = 512;
     n = rw_cdb(cdb, 0x28, 7, 1, false);
@@ -1257,6 +1374,24 @@ static void test_scsi_unmap(void)
     unmap(0, 0, b, len, ranges, 256, &r);
     CHECK(refused(&r, ANS_SRB_BAD_SRB_BLOCK_LENGTH, 0x24));
     free(b);
+    /* DMRL of identify CNS 06h instead of 256; it alone says the controller deallocates */
+    g_info.dmrl = 3;
+    b = unmap_params(3, lba, count, &len);
+    unmap(0, 0, b, len, ranges, 256, &r);
+    CHECK(r.action == ANS_SCSI_UNMAP && r.nranges == 3);
+    g_info.oncs = 0;
+    unmap(0, 0, b, len, ranges, 256, &r);
+    CHECK(r.action == ANS_SCSI_UNMAP && r.nranges == 3);
+    g_info.oncs = 4;
+    free(b);
+    b = unmap_params(4, lba, count, &len);
+    unmap(0, 0, b, len, ranges, 256, &r);
+    CHECK(refused(&r, ANS_SRB_BAD_SRB_BLOCK_LENGTH, 0x24));
+    g_info.dmrl = 255;
+    unmap(0, 0, b, len, ranges, 256, &r);
+    CHECK(r.action == ANS_SCSI_UNMAP && r.nranges == 4);
+    free(b);
+    fixture();
     /* 256 said, one given: all 256 taken, 255 of them from past the parameters */
     b = unmap_params(1, lba, count, &len);
     bset16(b + 2, 256 * 16);
@@ -1272,7 +1407,7 @@ static void test_scsi_unmap(void)
 
 static void test_scsi_simple(void)
 {
-    static const uint8_t no_ops[4] = {0x00, 0x2f, 0x8f, 0x1b};
+    static const uint8_t no_ops[3] = {0x00, 0x2f, 0x8f};
     static const uint8_t refused_ops[] = {0x03, 0x04, 0x07, 0x16, 0x17, 0x3c, 0x3e, 0x41,
                                           0x4c, 0x85, 0x89, 0x91, 0x93, 0xa1, 0xa3, 0xaf};
     struct ans_scsi_reply r;
@@ -1303,18 +1438,319 @@ static void test_scsi_simple(void)
         lun(0, cdb, 16, D_IN, NULL, 0, &r);
         CHECK(refused(&r, ANS_SRB_INVALID_REQUEST, 0x20));
     }
-    /* PERSISTENT RESERVE IN, REPORT CAPABILITIES: stornvme answers it without the ONCS check */
-    memset(cdb, 0, sizeof(cdb));
-    cdb[0] = 0x5e;
-    cdb[1] = 0x02;
-    {
-        uint8_t *b = mem(8, 0xee);
-        lun(0, cdb, 10, D_IN, b, 8, &r);
-        DIFF(!refused(&r, ANS_SRB_INVALID_REQUEST, 0x20),
-             "PERSISTENT RESERVE IN / REPORT CAPABILITIES: stornvme answers it (0x22920), the "
-             "code refuses the opcode");
+}
+
+/* ------------------------------------------------------------------------------- */
+/* START STOP UNIT (stornvme 0xa1e0, RE-C 1.3)                                        */
+
+static void start_stop(uint32_t l, uint8_t byte1, uint8_t byte4, struct ans_scsi_reply *r)
+{
+    uint8_t cdb[6] = {0x1b, 0, 0, 0, 0, 0};
+
+    cdb[1] = byte1;
+    cdb[4] = byte4;
+    lun(l, cdb, 6, 0, NULL, 0, r);
+}
+
+static void test_scsi_start_stop(void)
+{
+    uint8_t cdb[6] = {0x1b, 0, 0, 0, 0, 0};
+    struct ans_scsi_reply r;
+    struct ans_completion c;
+
+    fixture();
+    g_info.npss = 4;
+    /* IMMED, START or STOP: refused, and not counted */
+    for (uint32_t i = 0; i < 4; i++) {
+        start_stop(i % NLUNS, 0x01, (uint8_t)(i & 1), &r);
+        CHECK(refused(&r, ANS_SRB_INVALID_REQUEST, 0x24));
+    }
+    CHECK(g_state.unit_started && g_state.unit_stops == 0);
+    /* START of a started unit: nothing */
+    start_stop(0, 0, 1, &r);
+    CHECK(good_nolen(&r));
+    /* as many STOPs as there are LUNs, whichever they are for: the last power state (NPSS) */
+    start_stop(0, 0, 0, &r);
+    CHECK(good_nolen(&r));
+    start_stop(0, 0, 0, &r);
+    CHECK(good_nolen(&r));
+    start_stop(1, 0, 1, &r); /* still started: no command, the count stays */
+    CHECK(good_nolen(&r) && g_state.unit_started);
+    start_stop(2, 0, 0, &r);
+    CHECK(admin_is(&r, 0x09, 0, 0x02, 4, 0, false) && !g_state.unit_started);
+    c = done_with(0, 0, 0);
+    lun_done(2, cdb, 6, NULL, 0, &c, NULL, &r);
+    CHECK(good_nolen(&r));
+    /* a STOP more than there are LUNs */
+    start_stop(0, 0, 0, &r);
+    CHECK(admin_is(&r, 0x09, 0, 0x02, 4, 0, false));
+    /* the next START: power state 0, and the count begins again */
+    start_stop(1, 0, 1, &r);
+    CHECK(admin_is(&r, 0x09, 0, 0x02, 0, 0, false) && g_state.unit_started);
+    lun_done(1, cdb, 6, NULL, 0, &c, NULL, &r);
+    CHECK(good_nolen(&r));
+    start_stop(1, 0, 1, &r);
+    CHECK(good_nolen(&r));
+    start_stop(0, 0, 0, &r);
+    CHECK(good_nolen(&r));
+    start_stop(0, 0, 0, &r);
+    CHECK(good_nolen(&r));
+    /* POWER CONDITION, its modifier, NO_FLUSH and LOEJ are not looked at */
+    start_stop(0, 0xfe, 0xfe, &r);
+    CHECK(admin_is(&r, 0x09, 0, 0x02, 4, 0, false));
+    start_stop(0, 0xfe, 0xff, &r);
+    CHECK(admin_is(&r, 0x09, 0, 0x02, 0, 0, false));
+    fixture();
+    /* one LUN: its STOP; with NPSS 0, as the M4 has it, that is power state 0 */
+    g_ctrl.nluns = 1;
+    start_stop(0, 0, 0, &r);
+    CHECK(admin_is(&r, 0x09, 0, 0x02, 0, 0, false));
+    /* not run, or failed: what was noted stays */
+    lun_done(0, cdb, 6, NULL, 0, NULL, NULL, &r);
+    CHECK(bare_error(&r) && !g_state.unit_started);
+    start_stop(0, 0, 1, &r);
+    c = done_with(0x002, 0, 0);
+    lun_done(0, cdb, 6, NULL, 0, &c, NULL, &r);
+    CHECK(failed(&r, ANS_SRB_ERROR, 5, 0x24, 0) && g_state.unit_started);
+    fixture();
+}
+
+/* ------------------------------------------------------------------------------- */
+/* PERSISTENT RESERVE IN, OUT (stornvme 0x22920, 0x22a40, RE-C 1.9, 1.10)             */
+
+/* REPORT CAPABILITIES on LUN 0, its Get Features ended with c: 8 bytes that were fill. */
+static uint8_t *capabilities(uint8_t fill, const struct ans_completion *c,
+                             struct ans_scsi_reply *r)
+{
+    static const uint8_t cdb[10] = {0x5e, 0x02, 0, 0, 0, 0, 0, 0, 8, 0};
+    uint8_t *b = mem(8, fill);
+
+    lun(0, cdb, 10, D_IN, b, 8, r);
+    CHECK(admin_is(r, 0x0a, 1, 0x83, 0, 0, false) && all_are(b, 8, fill));
+    lun_done(0, cdb, 10, b, 8, c, NULL, r);
+    return b;
+}
+
+static void test_scsi_reserve_in(void)
+{
+    /* where the bits of RESCAP go: the byte, the bit; bit 7 nowhere */
+    static const uint8_t place[7][2] = {{2, 0x01}, {4, 0x02}, {4, 0x08}, {4, 0x20},
+                                        {4, 0x40}, {4, 0x80}, {5, 0x01}};
+    static const uint8_t m4[8] = {0x00, 0x08, 0x04, 0x80, 0, 0, 0, 0};
+    static const uint8_t m4_ff[8] = {0x00, 0x08, 0x66, 0x8e, 0x15, 0xfe, 0xff, 0xff};
+    static const uint8_t all[8] = {0x00, 0x08, 0x05, 0x81, 0xea, 0x01, 0, 0};
+    static const uint8_t other[] = {0, 1, 3, 4, 0x1f};
+    uint8_t cdb[10] = {0x5e, 0x02, 0, 0, 0, 0, 0, 0, 8, 0};
+    struct ans_scsi_reply r;
+    struct ans_completion c = done_with(0, 0, 0);
+    uint8_t want[8];
+    uint8_t *b;
+
+    fixture();
+    /* REPORT CAPABILITIES: whatever ONCS and RESCAP say; the buffer is not zeroed first */
+    b = capabilities(0, &c, &r);
+    CHECK(good_nolen(&r) && !r.plain_success && memcmp(b, m4, 8) == 0);
+    free(b);
+    b = capabilities(0xff, &c, &r);
+    CHECK(good_nolen(&r) && memcmp(b, m4_ff, 8) == 0);
+    free(b);
+    /* bit 0 of what the feature is, no other of its bits */
+    c = done_with(0, 0xfffffffeu, 0xffffffffu);
+    b = capabilities(0, &c, &r);
+    CHECK(good_nolen(&r) && memcmp(b, m4, 8) == 0);
+    free(b);
+    /* the LUN's RESCAP */
+    c = done_with(0, 1, 0);
+    g_ns[0].rescap = 0xff;
+    b = capabilities(0, &c, &r);
+    CHECK(good_nolen(&r) && memcmp(b, all, 8) == 0);
+    free(b);
+    c = done_with(0, 0, 0);
+    for (uint32_t i = 0; i < 8; i++) {
+        g_ns[0].rescap = (uint8_t)(1u << i);
+        memcpy(want, m4, 8);
+        if (i < 7)
+            want[place[i][0]] = (uint8_t)(want[place[i][0]] | place[i][1]);
+        b = capabilities(0, &c, &r);
+        CHECK(good_nolen(&r) && memcmp(b, want, 8) == 0);
         free(b);
     }
+    fixture();
+    /* another LUN's; the bits above the service action are not looked at */
+    b = mem(64, 0xee);
+    cdb[1] = 0xe2;
+    g_ns[1].rescap = 1;
+    lun(1, cdb, 10, D_IN, b, 64, &r);
+    CHECK(admin_is(&r, 0x0a, 2, 0x83, 0, 0, false));
+    lun_done(1, cdb, 10, b, 64, &c, NULL, &r);
+    CHECK(good_nolen(&r) && b[2] == 0x67 && all_are(b + 6, 58, 0xee));
+    fixture();
+    /* the Get Features failed: SUCCESS all the same, over the sense its error made */
+    cdb[1] = 0x02;
+    c = done_with(0x002, 1, 0);
+    memset(b, 0, 64);
+    lun(0, cdb, 10, D_IN, b, 64, &r);
+    lun_done(0, cdb, 10, b, 64, &c, NULL, &r);
+    CHECK(r.action == ANS_SCSI_COMPLETE && r.srb_status == ANS_SRB_SUCCESS && r.plain_success &&
+          r.status == ANS_SCSI_CHECK_CONDITION && r.sense && r.sense_key == 5 && r.asc == 0x24 &&
+          r.ascq == 0 && !r.set_length && sense_image(&r, 18));
+    CHECK(b[0] == 0 && b[1] == 8 && b[2] == 4 && b[3] == 0x81);
+    c = done_with(0x4083, 0, 0);
+    lun(0, cdb, 10, D_IN, b, 64, &r);
+    lun_done(0, cdb, 10, b, 64, &c, NULL, &r);
+    CHECK(r.srb_status == ANS_SRB_SUCCESS && r.plain_success &&
+          r.status == ANS_SCSI_RESERVATION_CONFLICT && r.sense && r.sense_key == 0 && r.asc == 0 &&
+          b[3] == 0x80);
+    c = done_with(0x01d, 0, 0); /* 18h elsewhere */
+    lun(0, cdb, 10, D_IN, b, 64, &r);
+    lun_done(0, cdb, 10, b, 64, &c, NULL, &r);
+    CHECK(r.srb_status == ANS_SRB_SUCCESS && r.plain_success && r.sense && r.sense_key == 2);
+    c = done_with(0x7ff, 0, 0); /* a status that makes no sense data */
+    lun(0, cdb, 10, D_IN, b, 64, &r);
+    lun_done(0, cdb, 10, b, 64, &c, NULL, &r);
+    CHECK(r.srb_status == ANS_SRB_SUCCESS && r.status == ANS_SCSI_GOOD && !r.sense);
+    /* not run: 04, nothing written */
+    memset(b, 0xee, 64);
+    lun(0, cdb, 10, D_IN, b, 64, &r);
+    lun_done(0, cdb, 10, b, 64, NULL, NULL, &r);
+    CHECK(bare_error(&r) && all_are(b, 64, 0xee));
+    /* less room than the allocation length, an allocation length below 8: 06, no sense */
+    bset16(cdb + 7, 65);
+    lun(0, cdb, 10, D_IN, b, 64, &r);
+    CHECK(plain(&r, ANS_SRB_INVALID_REQUEST));
+    bset16(cdb + 7, 64);
+    lun(0, cdb, 10, D_IN, b, 64, &r);
+    CHECK(r.action == ANS_SCSI_ADMIN);
+    bset16(cdb + 7, 0x140);
+    lun(0, cdb, 10, D_IN, b, 64, &r);
+    CHECK(plain(&r, ANS_SRB_INVALID_REQUEST));
+    bset16(cdb + 7, 7);
+    lun(0, cdb, 10, D_IN, b, 64, &r);
+    CHECK(plain(&r, ANS_SRB_INVALID_REQUEST));
+
+    /* the other service actions without reservations (ONCS bit 5): 06, no sense */
+    bset16(cdb + 7, 8);
+    for (size_t i = 0; i < sizeof(other); i++) {
+        cdb[1] = other[i];
+        lun(0, cdb, 10, D_IN, b, 64, &r);
+        CHECK(plain(&r, ANS_SRB_INVALID_REQUEST));
+    }
+    /* with ONCS bit 5 and no RESCAP: 0, 1 and 3 the same, the others refused; the
+       allocation length is looked at first */
+    g_info.oncs = 0x24;
+    for (size_t i = 0; i < sizeof(other); i++) {
+        cdb[1] = other[i];
+        bset16(cdb + 7, 8);
+        lun(0, cdb, 10, D_IN, b, 64, &r);
+        if (other[i] < 4)
+            CHECK(plain(&r, ANS_SRB_INVALID_REQUEST));
+        else
+            CHECK(refused(&r, ANS_SRB_INVALID_REQUEST, 0x24));
+        bset16(cdb + 7, 65);
+        lun(0, cdb, 10, D_IN, b, 64, &r);
+        CHECK(plain(&r, ANS_SRB_INVALID_REQUEST));
+    }
+    CHECK(all_are(b, 64, 0xee));
+    free(b);
+    fixture();
+}
+
+/*
+ * A SCOPE other than 0 with a service action other than 0, 3, 6 and 7 is left out: there
+ * stornvme goes on with an empty command, probably by mistake (RE-C 1.10).
+ */
+static void test_scsi_reserve_out(void)
+{
+    static const uint8_t scoped[4] = {0, 3, 6, 7};
+    uint8_t cdb[10] = {0x5f, 0, 0, 0, 0, 0, 0, 0, 24, 0};
+    struct ans_scsi_reply r;
+    uint8_t *b = mem(24, 0);
+
+    fixture();
+    /* TYPE is 1, 3 or 5-8; another one with service action 1, 2, 4 or 5: 06, no sense */
+    for (uint32_t sa = 0; sa < 0x20; sa++) {
+        for (uint32_t type = 0; type < 16; type++) {
+            bool known = type == 1 || type == 3 || (type >= 5 && type <= 8);
+
+            cdb[1] = (uint8_t)sa;
+            cdb[2] = (uint8_t)type;
+            lun(0, cdb, 10, D_OUT, b, 24, &r);
+            if (!known && (sa == 1 || sa == 2 || sa == 4 || sa == 5))
+                CHECK(plain(&r, ANS_SRB_INVALID_REQUEST));
+            else /* no reservations (ONCS bit 5) */
+                CHECK(refused(&r, ANS_SRB_INVALID_REQUEST, 0x24));
+        }
+    }
+    for (size_t i = 0; i < sizeof(scoped); i++) {
+        cdb[1] = (uint8_t)(0xe0 | scoped[i]);
+        cdb[2] = 0xf1;
+        lun(0, cdb, 10, D_OUT, b, 24, &r);
+        CHECK(refused(&r, ANS_SRB_INVALID_REQUEST, 0x24));
+    }
+    /* ONCS bit 5 alone or RESCAP alone is not enough; before the data's length (06) */
+    cdb[1] = 0;
+    cdb[2] = 1;
+    g_info.oncs = 0x24;
+    lun(0, cdb, 10, D_OUT, b, 24, &r);
+    CHECK(refused(&r, ANS_SRB_INVALID_REQUEST, 0x24));
+    lun(0, cdb, 10, D_OUT, NULL, 0, &r);
+    CHECK(refused(&r, ANS_SRB_INVALID_REQUEST, 0x24));
+    g_info.oncs = 4;
+    g_ns[0].rescap = 0x7f;
+    lun(0, cdb, 10, D_OUT, b, 24, &r);
+    CHECK(refused(&r, ANS_SRB_INVALID_REQUEST, 0x24));
+    lun(0, cdb, 10, D_OUT, b, 23, &r);
+    CHECK(refused(&r, ANS_SRB_INVALID_REQUEST, 0x24));
+    free(b);
+    fixture();
+}
+
+/* ------------------------------------------------------------------------------- */
+/* READ BUFFER(16) (stornvme 0xabec, 0x1d368, RE-C 1.11), without telemetry (LPA 0)   */
+
+static void test_scsi_read_buffer(void)
+{
+    static const uint8_t ids[] = {0x01, 0x0f, 0x10, 0x11, 0xef, 0xf0, 0xff};
+    uint8_t cdb[16];
+    struct ans_scsi_reply r;
+    uint8_t *b = mem(0x200, 0xee);
+
+    fixture();
+    memset(cdb, 0, sizeof(cdb));
+    cdb[0] = 0x9b;
+    /* modes other than 1Ch: 06, no sense */
+    for (uint32_t mode = 0; mode < 0x20; mode++) {
+        if (mode == 0x1c)
+            continue;
+        cdb[1] = (uint8_t)(0xe0 | mode);
+        lun(0, cdb, 16, D_IN, b, 0x200, &r);
+        CHECK(plain(&r, ANS_SRB_INVALID_REQUEST));
+        lun(0, cdb, 16, D_IN, NULL, 0, &r);
+        CHECK(plain(&r, ANS_SRB_INVALID_REQUEST));
+    }
+    /* mode 1Ch, buffer 0 (byte 14): its header needs 30h bytes */
+    cdb[1] = 0xfc;
+    lun(0, cdb, 16, D_IN, b, 0x30, &r);
+    CHECK(plain(&r, ANS_SRB_INVALID_REQUEST));
+    lun(0, cdb, 16, D_IN, b, 0x200, &r);
+    CHECK(plain(&r, ANS_SRB_INVALID_REQUEST));
+    lun(0, cdb, 16, D_IN, b, 0x2f, &r);
+    CHECK(plain(&r, ANS_SRB_BAD_SRB_BLOCK_LENGTH));
+    lun(0, cdb, 16, D_IN, NULL, 0x200, &r);
+    CHECK(plain(&r, ANS_SRB_BAD_SRB_BLOCK_LENGTH));
+    cdb[2] = 0x10; /* not the buffer's number */
+    lun(0, cdb, 16, D_IN, b, 0, &r);
+    CHECK(plain(&r, ANS_SRB_BAD_SRB_BLOCK_LENGTH));
+    /* the other buffers: 06, whatever the length */
+    for (size_t i = 0; i < sizeof(ids); i++) {
+        cdb[14] = ids[i];
+        lun(0, cdb, 16, D_IN, b, 0x200, &r);
+        CHECK(plain(&r, ANS_SRB_INVALID_REQUEST));
+        lun(0, cdb, 16, D_IN, b, 0x2f, &r);
+        CHECK(plain(&r, ANS_SRB_INVALID_REQUEST));
+    }
+    CHECK(all_are(b, 0x200, 0xee));
+    free(b);
 }
 
 /* ------------------------------------------------------------------------------- */
@@ -1543,8 +1979,11 @@ static void test_scsi_mode_select(void)
     /* the caching page's WCE goes to Set Features 06h, the rest is not looked at */
     b = select_params(false, 0, 0x08, 0x0a, 0x04, 12, &len);
     select_cdb(cdb, false, 0x10, len);
+    CHECK(!g_state.wce_set);
     lun(0, cdb, 6, D_OUT, b, len, &r);
     CHECK(admin_is(&r, 0x09, 0, 0x06, 1, 0, false));
+    /* remembered when the command is built (0x22884, RE-C 1.6) */
+    CHECK(g_state.wce_set && g_state.wce_on);
     c = done_with(0, 0, 0);
     lun_done(0, cdb, 6, b, len, &c, NULL, &r);
     CHECK(good_nolen(&r));
@@ -1591,15 +2030,26 @@ static void test_scsi_mode_select(void)
     g_info.vwc = 0;
     lun(0, cdb, 6, D_OUT, b, len, &r);
     CHECK(refused(&r, ANS_SRB_INVALID_REQUEST, 0x24));
+    /* what is refused is not remembered */
     fixture();
-    /* the Set Features did not run, or failed */
+    g_info.vwc = 0;
+    lun(0, cdb, 6, D_OUT, b, len, &r);
+    g_info.vwc = 1;
+    cdb[1] = 0x00;
+    lun(0, cdb, 6, D_OUT, b, len, &r);
+    cdb[1] = 0x10;
+    lun(0, cdb, 6, D_OUT, b, len - 1, &r);
+    lun(0, cdb, 6, D_OUT, NULL, len, &r);
+    CHECK(!g_state.wce_set);
+    /* the Set Features did not run, or failed: remembered all the same; the last one counts */
     lun(0, cdb, 6, D_OUT, b, len, &r);
     lun_done(0, cdb, 6, b, len, NULL, NULL, &r);
-    CHECK(bare_error(&r));
-    lun(0, cdb, 6, D_OUT, b, len, &r);
+    CHECK(bare_error(&r) && g_state.wce_set && g_state.wce_on);
+    b[6] = 0xfb;
+    lun(1, cdb, 6, D_OUT, b, len, &r);
     c = done_with(0x002, 0, 0);
-    lun_done(0, cdb, 6, b, len, &c, NULL, &r);
-    CHECK(failed(&r, ANS_SRB_ERROR, 5, 0x24, 0));
+    lun_done(1, cdb, 6, b, len, &c, NULL, &r);
+    CHECK(failed(&r, ANS_SRB_ERROR, 5, 0x24, 0) && g_state.wce_set && !g_state.wce_on);
     free(b);
 
     /* a block descriptor before the page */
@@ -1905,9 +2355,15 @@ static void test_scsi_write_buffer(void)
     CHECK(bare_error(&r) && !r.reset_controller);
     commit(1, 0x10b, 0, &r);
     CHECK(good_nolen(&r) && !r.reset_controller);
+    g_info.cap = 1ull << 36; /* CAP.NSSRS: there is a subsystem reset */
     commit(1, 0x110, 0, &r);
     CHECK(good_nolen(&r) && r.reset_controller);
+    g_info.cap = 0;
+    commit(1, 0x110, 0, &r);
+    CHECK(good_nolen(&r) && !r.reset_controller); /* no subsystem reset, and no other */
     commit(1, 0x111, 0, &r);
+    CHECK(good_nolen(&r) && r.reset_controller);
+    commit(1, 0x4111, 0, &r);
     CHECK(good_nolen(&r) && r.reset_controller);
     commit(1, 0x106, 0, &r);
     CHECK(bare_error(&r) && !r.reset_controller);
@@ -1934,7 +2390,7 @@ static void test_scsi_write_buffer(void)
     CHECK(bare_error(&r));
     commit(1, 0x10b, 0, &r);
     CHECK(good_nolen(&r) && !r.reset_controller);
-    commit(1, 0x110, 0, &r);
+    commit(1, 0x111, 0, &r);
     CHECK(good_nolen(&r) && r.reset_controller);
     commit(1, 0x206, 0, &r);
     CHECK(bare_error(&r));
@@ -2002,7 +2458,11 @@ static void test_scsi_sanitize(void)
     sanitize(1, 0x23, &r);
     c = done_with(0x01d, 0, 0);
     lun_done(1, cdb, 10, NULL, 0, &c, NULL, &r);
-    CHECK(failed(&r, ANS_SRB_OPERATION_IN_PROGRESS, 2, 0x04, 0x04));
+    CHECK(r.action == ANS_SCSI_COMPLETE && r.srb_status == 0x05 && !r.sense); /* 0x1f7b0 */
+    sanitize(1, 0x23, &r);
+    c = done_with(0x002, 0, 0);
+    lun_done(1, cdb, 10, NULL, 0, &c, NULL, &r);
+    CHECK(bare_error(&r)); /* any other error */
 
     /* else Format NVM with secure erase, when it does not reach other namespaces */
     g_info.sanicap = 0;
@@ -2074,7 +2534,7 @@ static void test_scsi_security(void)
     CHECK(admin_is(&r, 0x82, 0, 0xef123400u, 512, 512, false));
     d = pattern(512, 3);
     lun_done(0, cdb, 12, b, 512, &c, d, &r);
-    CHECK(good_len(&r, 512) && memcmp(b, d, 512) == 0);
+    CHECK(good_nolen(&r) && memcmp(b, d, 512) == 0); /* the transfer length stays (RE-C 1.8) */
     free(b);
     /* a smaller buffer than the length: 06h, as stornvme answers it */
     b = mem(256, 0xee);
@@ -2106,7 +2566,7 @@ static void test_scsi_security(void)
     lun(0, cdb, 12, D_IN, NULL, 0, &r);
     CHECK(admin_is(&r, 0x82, 0, 0xef123400u, 0, 0, false));
     lun_done(0, cdb, 12, NULL, 0, &c, NULL, &r);
-    CHECK(good_len(&r, 0));
+    CHECK(good_nolen(&r));
     /* OUT: Security Send from the request's buffer */
     b = pattern(512, 5);
     security_cdb(cdb, false, 0, 512);
@@ -2137,6 +2597,71 @@ static void test_scsi_security(void)
 }
 
 /* ------------------------------------------------------------------------------- */
+/* Success: SCT 0 and SC 0, whatever CRD, More and DNR say (stornvme 0xc3fc, RE-D 2.2) */
+
+static const int g_bits[5] = {0x0800, 0x1000, 0x2000, 0x4000, 0x7800};
+
+/* cdb on LUN 0, every command of it ended with status: was there one, and GOOD at the end? */
+static bool ends_good(const uint8_t *cdb, uint32_t cdb_len, uint32_t flags, uint8_t *buf,
+                      uint32_t len, int status)
+{
+    struct ans_scsi_reply r;
+    struct ans_completion c = done_with(status, 0, 0);
+    uint32_t steps = 0;
+
+    lun(0, cdb, cdb_len, flags, buf, len, &r);
+    for (; r.action == ANS_SCSI_ADMIN && steps < 4; steps++) {
+        uint8_t *d = mem(r.admin.bytes, 0);
+
+        lun_done(0, cdb, cdb_len, buf, len, &c, d, &r);
+        free(d);
+    }
+    return steps > 0 && good(&r) && !r.plain_success;
+}
+
+static void test_scsi_status_bits(void)
+{
+    static const uint8_t stop[6] = {0x1b, 0, 0, 0, 0, 0};
+    static const uint8_t erase[10] = {0x48, 0x02, 0, 0, 0, 0, 0, 0, 0, 0};
+    static const uint8_t capable[10] = {0x5e, 0x02, 0, 0, 0, 0, 0, 0, 8, 0};
+    struct ans_scsi_reply r;
+    uint8_t cdb[16];
+    uint32_t len;
+    uint8_t *b;
+
+    for (uint32_t i = 0; i < 5; i++) {
+        fixture_rich();
+        b = mem(512, 0);
+        mode_sense_cdb(cdb, false, 0x08);
+        CHECK(ends_good(cdb, 6, D_IN, b, 512, g_bits[i]));
+        log_sense_cdb(cdb, 0, 0x4d, 0);
+        CHECK(ends_good(cdb, 10, D_IN, b, 512, g_bits[i]));
+        CHECK(ends_good(capable, 10, D_IN, b, 8, g_bits[i]));
+        security_cdb(cdb, true, 0, 512);
+        CHECK(ends_good(cdb, 12, D_IN, b, 512, g_bits[i]));
+        security_cdb(cdb, false, 0, 512);
+        CHECK(ends_good(cdb, 12, D_OUT, b, 512, g_bits[i]));
+        CHECK(ends_good(stop, 6, 0, NULL, 0, g_bits[i]));
+        g_info.sanicap = 0; /* by Format NVM */
+        g_info.fna = 0;
+        CHECK(ends_good(erase, 10, 0, NULL, 0, g_bits[i]));
+        free(b);
+        fixture();
+        b = mem(4096, 0);
+        download_cdb(cdb, 0, 4096);
+        CHECK(ends_good(cdb, 10, D_OUT, b, 4096, g_bits[i]));
+        free(b);
+        commit(1, g_bits[i], 0, &r);
+        CHECK(good_nolen(&r) && r.reset_controller);
+        b = select_params(false, 0, 0x08, 0x0a, 0x04, 12, &len);
+        select_cdb(cdb, false, 0x10, len);
+        CHECK(ends_good(cdb, 6, D_OUT, b, len, g_bits[i]));
+        free(b);
+    }
+    fixture();
+}
+
+/* ------------------------------------------------------------------------------- */
 /* No namespace, short CDBs (stornvme ScsiToNVMe 0xa870)                              */
 
 static void test_scsi_no_namespace(void)
@@ -2153,7 +2678,7 @@ static void test_scsi_no_namespace(void)
         cdb[0] = (uint8_t)op;
         scsi(NULL, 4, cdb, 16, D_IN, b, 64, &r);
         if (op == 0xa0)
-            CHECK(good_len(&r, 32));
+            CHECK(good_nolen(&r));
         else if (op == 0xa2 || op == 0xb5)
             CHECK(refused(&r, ANS_SRB_INVALID_REQUEST, 0x24)); /* OACS bit 0, not the LUN */
         else
@@ -2183,16 +2708,6 @@ static void test_scsi_no_namespace(void)
 /* ------------------------------------------------------------------------------- */
 /* Every opcode with every kind of buffer                                            */
 
-/*
- * Opcodes whose handler reads CDB bytes 6-9 without looking at the CDB length (WRITE
- * BUFFER, SECURITY PROTOCOL IN/OUT): a reported bug. Shorter CDBs of these get 16 bytes
- * of room, so that the run goes on; harmless in the miniport, whose CDB has 16.
- */
-static bool reads_past_cdb(uint32_t op)
-{
-    return op == 0x3b || op == 0xa2 || op == 0xb5;
-}
-
 #define SWEEP_RANGES 8
 
 /* What is wrong with a reply, or NULL. */
@@ -2205,12 +2720,16 @@ static const char *reply_problem(const struct ans_scsi_reply *r, uint8_t op,
         return "the opcode is not in the reply";
     switch (r->action) {
         case ANS_SCSI_COMPLETE:
-            if (r->srb_status == ANS_SRB_SUCCESS && (r->status != ANS_SCSI_GOOD || r->sense))
+            if (r->plain_success && (op != 0x5e || r->srb_status != ANS_SRB_SUCCESS))
+                return "plain_success where stornvme does not force SUCCESS";
+            if (r->srb_status == ANS_SRB_SUCCESS && (r->status != ANS_SCSI_GOOD || r->sense) &&
+                !r->plain_success)
                 return "SUCCESS with an error status";
             if (r->status == ANS_SCSI_CHECK_CONDITION && !r->sense)
                 return "CHECK CONDITION without sense";
             if (r->sense && r->status != ANS_SCSI_CHECK_CONDITION &&
-                r->status != ANS_SCSI_TASK_ABORTED && r->status != ANS_SCSI_COMMAND_TERMINATED)
+                r->status != ANS_SCSI_TASK_ABORTED && r->status != ANS_SCSI_COMMAND_TERMINATED &&
+                r->status != ANS_SCSI_RESERVATION_CONFLICT)
                 return "sense without an error status";
             if (r->set_length && r->length > len)
                 return "a transfer length beyond the buffer";
@@ -2236,6 +2755,9 @@ static const char *reply_problem(const struct ans_scsi_reply *r, uint8_t op,
         case ANS_SCSI_ADMIN:
             if (r->admin.bytes > 2u * 1024u * 1024u)
                 return "an admin command larger than 2 MiB";
+            if ((op == 0x1b && r->admin.cmd.opcode != 0x09) ||
+                (op == 0x5e && r->admin.cmd.opcode != 0x0a) || op == 0x5f || op == 0x9b)
+                return "an admin command stornvme does not send";
             /* WRITE BUFFER goes out longer than its request, as stornvme sends it */
             if (r->admin.to_device && (uint64_t)r->admin.buf_offset + r->admin.bytes > len &&
                 op != 0x3b)
@@ -2264,7 +2786,8 @@ static const char *run_one(const struct ans_ns *ns, uint32_t nsid, const uint8_t
                            uint32_t cdb_len, uint32_t flags, uint8_t *buf, uint32_t len,
                            uint32_t pick)
 {
-    static const int statuses[9] = {0, 0x002, 0x004, 0x106, 0x107, 0x10b, 0x110, 0x01d, 0x281};
+    static const int statuses[13] = {0,     0x002, 0x004, 0x106, 0x107, 0x10b,  0x110,
+                                     0x01d, 0x281, 0x082, 0x083, 0x700, 0x4000};
     struct ans_range *ranges = malloc(SWEEP_RANGES * sizeof(*ranges));
     struct ans_scsi_reply r;
     const char *p;
@@ -2274,7 +2797,7 @@ static const char *run_one(const struct ans_ns *ns, uint32_t nsid, const uint8_t
     p = reply_problem(&r, cdb[0], ns, len, ranges);
     for (uint32_t step = 0; !p && r.action == ANS_SCSI_ADMIN; step++) {
         uint32_t k = pick + step;
-        struct ans_completion c = done_with(statuses[k % 9], k * 0x01010101u, 0);
+        struct ans_completion c = done_with(statuses[k % 13], k * 0x01010101u, 0);
         uint8_t *data;
 
         if (step == 4) {
@@ -2321,9 +2844,16 @@ static void test_scsi_sweep(void)
         for (uint32_t op = 0; op < 256; op++) {
             for (uint32_t ci = 0; ci < 4; ci++) {
                 uint32_t cl = cdb_lens[ci];
-                uint8_t *cdb = mem(cl < 10 && reads_past_cdb(op) ? 16 : cl, 0);
+                uint8_t *cdb = mem(cl, 0);
 
                 cdb[0] = (uint8_t)op;
+                if (op == 0x5e) { /* REPORT CAPABILITIES */
+                    cdb[1] = 0x02;
+                    if (cl >= 10)
+                        cdb[8] = 8;
+                }
+                if (op == 0x9b) /* telemetry */
+                    cdb[1] = 0x1c;
                 for (uint32_t li = 0; li < 11; li++) {
                     uint32_t len = li < 10 ? lens[li] : 0; /* the 11th: no buffer at all */
 
@@ -2365,7 +2895,7 @@ static void test_scsi_fuzz(void)
 {
     static const uint8_t ops[] = {0x00, 0x12, 0x15, 0x1a, 0x1b, 0x25, 0x28, 0x2a, 0x2f, 0x35,
                                   0x3b, 0x42, 0x48, 0x4d, 0x55, 0x5a, 0x88, 0x8a, 0x8f, 0x9e,
-                                  0xa0, 0xa2, 0xb5};
+                                  0xa0, 0xa2, 0xb5, 0x5e, 0x5f, 0x9b};
     static const uint8_t pages[] = {0x00, 0x80, 0x83, 0xb0, 0xb1, 0xb2, 0x08, 0x3f, 0x0d, 0x2f};
     static const uint32_t lens[] = {0, 1, 7, 8, 11, 12, 16, 20, 24, 28, 31, 32, 64, 255, 512,
                                     4096, 8192};
@@ -2378,7 +2908,7 @@ static void test_scsi_fuzz(void)
         uint32_t len = lens[rnd() % (sizeof(lens) / sizeof(lens[0]))];
         uint32_t flags = flag_set[rnd() % 4];
         uint32_t l = rnd() % 4;
-        uint8_t *cdb = mem(cl < 10 && reads_past_cdb(op) ? 16 : cl, 0);
+        uint8_t *cdb = mem(cl, 0);
         uint8_t *buf = mem(len, 0);
         const char *p;
 
@@ -2386,6 +2916,8 @@ static void test_scsi_fuzz(void)
             fixture_rich();
         else
             fixture();
+        g_state.unit_started = (rnd() & 1) != 0;
+        g_state.unit_stops = rnd() % 4;
         for (uint32_t i = 0; i < cl; i++)
             cdb[i] = (uint8_t)rnd();
         cdb[0] = (uint8_t)op;
@@ -2410,6 +2942,20 @@ static void test_scsi_fuzz(void)
             }
             if (op == 0x9e)
                 cdb[1] = 0x10;
+            if (op == 0x1b)
+                cdb[1] = 0;
+            if (op == 0x5e) {
+                cdb[1] = (uint8_t)(rnd() % 5);
+                if (cl >= 10) {
+                    cdb[7] = 0;
+                    cdb[8] = (uint8_t)(rnd() & 0x0f);
+                }
+            }
+            if (op == 0x9b) {
+                cdb[1] = 0x1c;
+                if (cl >= 15)
+                    cdb[14] = (uint8_t)(rnd() & 0x10);
+            }
             if ((op == 0xa2 || op == 0xb5) && cl >= 10) {
                 cdb[4] = (uint8_t)(cdb[4] & 0x80);
                 cdb[6] = cdb[7] = 0;
@@ -2442,6 +2988,8 @@ static void test_scsi_fuzz(void)
 #define Q_DATA 0x2cu  /* DataOffset of a query: the data right after the descriptor (0x50) */
 #define QX_DATA 0x44u /* of an "Ex" query or a SETPROTO request (0x68) */
 #define FIXED_MARK 0x5a5a5a5au
+
+#define RESET_STATUS 0x0e /* SRB_STATUS_BUS_RESET: a reset ended the request (RE-D 2.5) */
 
 /* An SRB_IO_CONTROL request of len bytes: the header, then zeros. */
 static uint8_t *ioctl_buf(uint32_t len, const char *signature, uint32_t code)
@@ -2510,6 +3058,17 @@ static void proto_end(uint32_t l, bool adapter, uint8_t *b, uint32_t len, int st
 
     proto_done(l, adapter, b, len, &c, data, r);
     free(data);
+}
+
+/* Runs a request of LUN l that takes one command and ends that without a completion. */
+static bool reset_ends(uint32_t l, uint8_t *b, uint32_t len, uint8_t srb,
+                       struct ans_proto_reply *r)
+{
+    proto_lun(l, b, len, r);
+    if (r->complete)
+        return false;
+    proto_done(l, false, b, len, NULL, NULL, r);
+    return r->complete && r->srb_status == srb;
 }
 
 static bool answered(const struct ans_proto_reply *r, uint8_t srb)
@@ -2710,6 +3269,32 @@ static void test_proto_identify(void)
         CHECK(answered(&r, ANS_SRB_INVALID_REQUEST));
         free(b);
     }
+    /* the CNS and the namespace before the length (0x21700, RE-D 1.8) */
+    b = query(1, 0x04, 1, 0xfff, &len);
+    proto_lun(0, b, len, &r);
+    CHECK(answered(&r, ANS_SRB_INVALID_REQUEST));
+    set32(b + 0x2c, 0x00);
+    set32(b + 0x30, 0);
+    proto_adapter(b, len, &r);
+    CHECK(answered(&r, ANS_SRB_INVALID_REQUEST));
+    set32(b + 0x30, 1);
+    proto_adapter(b, len, &r);
+    CHECK(answered(&r, ANS_SRB_BAD_SRB_BLOCK_LENGTH));
+    free(b);
+    /* a LUN without a namespace sends NSID 0, only an adapter request is refused */
+    for (uint32_t i = 0; i < 4; i++) {
+        static const uint32_t cns[4] = {0x00, 0x02, 0x03, 0x05};
+
+        b = query(1, cns[i], 3, 0x1000, &len);
+        memset(&r, 0xa5, sizeof(r));
+        ans_proto_ioctl(&g_ctrl, NULL, 4, false, b, len, &r);
+        CHECK(command_is(&r, 0x06, 0, cns[i], 0, 0x1000, 0x50, false));
+        set32(b + 0x30, 0);
+        proto_adapter(b, len, &r);
+        CHECK(cns[i] == 0x02 ? command_is(&r, 0x06, 0, 0x02, 0, 0x1000, 0x50, false)
+                             : answered(&r, ANS_SRB_INVALID_REQUEST));
+        free(b);
+    }
     /* less than 4 KiB of room; more is fine */
     b = query(1, 0x01, 0, 0xfff, &len);
     proto_lun(0, b, len, &r);
@@ -2907,6 +3492,31 @@ static void test_proto_log(void)
     proto_end(0, false, b, len, 0, 0, &r);
     proto_end(0, false, b, len, 0x0002, 0, &r);
     CHECK(answered(&r, ANS_SRB_SUCCESS) && get32(b + 0x38) == MAX_XFER);
+    free(b);
+    for (uint32_t i = 0; i < 5; i++) { /* CRD, More, DNR not looked at (0x2122c, RE-D 1.8) */
+        b = query(2, 0xc0, 0, 0x50000, &len);
+        proto_lun(0, b, len, &r);
+        proto_end(0, false, b, len, g_bits[i], 0, &r);
+        CHECK(!r.complete);
+        proto_end(0, false, b, len, 0x0002 | g_bits[i], 0, &r);
+        CHECK(answered(&r, ANS_SRB_SUCCESS) && get32(b + 0x38) == MAX_XFER);
+        free(b);
+    }
+    /* the type is: 1/02h fails; so does 0/02h of the first piece, and a reset */
+    b = query(2, 0xc0, 0, 0x50000, &len);
+    proto_lun(0, b, len, &r);
+    proto_end(0, false, b, len, 0, 0, &r);
+    proto_end(0, false, b, len, 0x0102, 0, &r);
+    CHECK(answered(&r, ANS_SRB_ERROR) && get32(b + 0x38) == 0);
+    set32(b + 0x38, 0x50000);
+    proto_lun(0, b, len, &r);
+    proto_end(0, false, b, len, 0x4002, 0, &r);
+    CHECK(answered(&r, ANS_SRB_ERROR) && get32(b + 0x38) == 0);
+    set32(b + 0x38, 0x50000);
+    proto_lun(0, b, len, &r);
+    proto_end(0, false, b, len, 0, 0, &r);
+    proto_done(0, false, b, len, NULL, NULL, &r);
+    CHECK(answered(&r, ANS_SRB_ERROR) && get32(b + 0x38) == 0);
     free(b);
     /* any other error of a later piece fails the request */
     b = query(2, 0xc0, 0, 0x50000, &len);
@@ -3227,9 +3837,7 @@ static void test_proto_setproto(void)
     free(b);
     /* not run, or failed: DataLength 0 */
     b = setproto(3, 0x81, 0, 0x10, &len);
-    proto_lun(0, b, len, &r);
-    proto_done(0, false, b, len, NULL, NULL, &r);
-    CHECK(answered(&r, ANS_SRB_ERROR) && get32(b + 0x38) == 0);
+    CHECK(reset_ends(0, b, len, RESET_STATUS, &r) && get32(b + 0x38) == 0);
     set32(b + 0x38, 0x10);
     proto_lun(0, b, len, &r);
     proto_end(0, false, b, len, 0x002, 0, &r);
@@ -3355,16 +3963,21 @@ static void test_proto_temperature(void)
     proto_done(0, false, b, len, &c, h, &r);
     CHECK(get16(b + 0x28) == 9 && get32(b + 0x20) == 0x18 + 9 * 16 &&
           get16(b + 0x34 + 8 * 16) == 8 && get16(b + 0x34 + 8 * 16 + 2) == 27);
-    /* a failure ends it with the mapped status */
+    /* a threshold not read (04 after a reset): what was written before stays */
     proto_done(0, false, b, len, NULL, NULL, &r);
-    CHECK(answered(&r, ANS_SRB_ERROR));
+    CHECK(answered(&r, ANS_SRB_ERROR) && get16(b + 0x28) == 9 &&
+          get32(b + 0x20) == 0x18 + 9 * 16 && get16(b + 0x34 + 8 * 16 + 2) == 27);
+    /* the log not read: the header, the rest zero; the mapped status, or the reset's */
+    memset(b + 0x1c, 0xee, len - 0x1c);
     proto_lun(0, b, len, &r);
     c = done_with(0x002, 0, 0);
     proto_done(0, false, b, len, &c, h, &r);
-    CHECK(answered(&r, ANS_SRB_ERROR));
-    proto_lun(0, b, len, &r);
-    proto_done(0, false, b, len, NULL, h, &r);
-    CHECK(answered(&r, ANS_SRB_ERROR));
+    CHECK(answered(&r, ANS_SRB_ERROR) && get32(b + 0x1c) == 0x28 && get32(b + 0x20) == 0x28 &&
+          get16(b + 0x24) == 0x8000 && get16(b + 0x26) == 0x8000 &&
+          all_are(b + 0x28, len - 0x28, 0));
+    memset(b + 0x1c, 0xee, len - 0x1c);
+    CHECK(reset_ends(0, b, len, RESET_STATUS, &r));
+    CHECK(get32(b + 0x1c) == 0x28 && get32(b + 0x20) == 0x28 && all_are(b + 0x28, len - 0x28, 0));
     proto_lun(0, b, len, &r);
     c = done_with(0, 0, 0);
     proto_done(0, false, b, len, &c, h, &r);
@@ -3396,8 +4009,12 @@ static void test_proto_endurance(void)
     }
     /* the endurance group log */
     b = ioctl_buf(0x54, "ENDURINF", QUERY_PROPERTY);
+    memset(b + 0x1c, 0xee, 0x38);
     proto_lun(0, b, 0x54, &r);
     CHECK(command_is(&r, 0x02, 0xffffffffu, 0x007f0009u, 0, 512, 0, false));
+    /* zeroed and filled in as the command goes out (0x1b250, RE-D 1.4) */
+    CHECK(get32(b + 0x18) == 0 && get32(b + 0x1c) == 0x38 && get32(b + 0x20) == 0x38 &&
+          all_are(b + 0x24, 0x30, 0));
     d = pattern(512, 0);
     d[5] = 7;
     proto_done(0, false, b, 0x54, &c, d, &r);
@@ -3415,13 +4032,26 @@ static void test_proto_endurance(void)
     CHECK(answered(&r, ANS_SRB_SUCCESS) && get32(b + 0x28) == 0x0102 && get32(b + 0x30) == 7);
     g_ns[1].endgid = 0;
     g_ns[1].nvmsetid = 0;
-    proto_lun(0, b, 0x54, &r);
-    proto_done(0, false, b, 0x54, NULL, NULL, &r);
-    CHECK(answered(&r, ANS_SRB_ERROR));
-    proto_lun(0, b, 0x54, &r);
+    free(b);
+    /* failed: Length 38h all the same (0x20e40), nothing of the log; all of a longer buffer
+       is zeroed */
+    b = ioctl_buf(0x80, "ENDURINF", QUERY_PROPERTY);
+    memset(b + 0x18, 0xee, 0x68);
+    CHECK(reset_ends(0, b, 0x80, RESET_STATUS, &r));
+    CHECK(get32(b + 0x18) == 0x38 && get32(b + 0x1c) == 0x38 && get32(b + 0x20) == 0x38 &&
+          all_are(b + 0x24, 0x5c, 0));
+    memset(b + 0x18, 0xee, 0x68);
+    proto_lun(0, b, 0x80, &r);
     c = done_with(0x002, 0, 0);
-    proto_done(0, false, b, 0x54, &c, d, &r);
-    CHECK(answered(&r, ANS_SRB_ERROR));
+    proto_done(0, false, b, 0x80, &c, d, &r);
+    CHECK(answered(&r, ANS_SRB_ERROR) && get32(b + 0x18) == 0x38 && get32(b + 0x1c) == 0x38 &&
+          get32(b + 0x20) == 0x38 && all_are(b + 0x24, 0x5c, 0));
+    c = done_with(0, 0, 0);
+    memset(b + 0x18, 0xee, 0x68);
+    proto_lun(0, b, 0x80, &r);
+    proto_done(0, false, b, 0x80, &c, d, &r);
+    CHECK(answered(&r, ANS_SRB_SUCCESS) && get32(b + 0x18) == 0x38 && get32(b + 0x30) == 7 &&
+          all_are(b + 0x54, 0x2c, 0));
     free(d);
     free(b);
 }
@@ -3457,9 +4087,7 @@ static void test_proto_set_temperature(void)
     c = done_with(0, 0, 0);
     proto_done(0, false, b, 0x2c, &c, NULL, &r);
     CHECK(answered(&r, ANS_SRB_SUCCESS));
-    proto_lun(0, b, 0x2c, &r);
-    proto_done(0, false, b, 0x2c, NULL, NULL, &r);
-    CHECK(answered(&r, ANS_SRB_ERROR));
+    CHECK(reset_ends(0, b, 0x2c, RESET_STATUS, &r));
     proto_lun(0, b, 0x2c, &r);
     c = done_with(0x002, 0, 0);
     proto_done(0, false, b, 0x2c, &c, NULL, &r);
@@ -3494,6 +4122,118 @@ static void test_proto_set_temperature(void)
     proto_lun(0, b, 0x2c, &r);
     CHECK(answered(&r, ANS_SRB_INVALID_REQUEST));
     free(b);
+}
+
+/* ------------------------------------------------------------------------------- */
+/* "QUEUEINF", "CREATEQU", "DELETEQU", the streams (stornvme 0x8688, RE-D 1.2, 1.5)   */
+
+#define STREAMS_OPEN 0x2d2828u
+#define STREAMS_QUERY 0x2d282cu
+#define STREAMS_PARAMS 0x2d2830u
+
+/* Sends a request to LUN l, with its namespace or without: the SRB status, 0 for a command. */
+static uint8_t ioctl_status(uint32_t l, bool has_ns, uint8_t *b, uint32_t len)
+{
+    struct ans_proto_reply r;
+
+    memset(&r, 0xa5, sizeof(r));
+    ans_proto_ioctl(&g_ctrl, has_ns ? &g_ns[l] : NULL, l + 1, false, b, len, &r);
+    return r.complete ? r.srb_status : 0;
+}
+
+static void test_proto_queues(void)
+{
+    static const uint32_t lens[] = {0x1c, 0x20, 0x40, 0x100};
+    static const struct {
+        const char *signature;
+        uint32_t code;
+        uint8_t srb;
+    } calls[] = {
+        {"QUEUEINF", QUERY_PROPERTY, ANS_SRB_SUCCESS}, /* no reserved queues to tell of */
+        {"QUEUEINF", SET_PROPERTY, ANS_SRB_INVALID_REQUEST},
+        {"QUEUEINF", SET_TEMPERATURE, ANS_SRB_INVALID_REQUEST},
+        {"QUEUEINX", QUERY_PROPERTY, ANS_SRB_INVALID_REQUEST},
+        {"CREATEQU", SET_PROPERTY, ANS_SRB_INVALID_REQUEST},
+        {"DELETEQU", SET_PROPERTY, ANS_SRB_INVALID_REQUEST},
+        {"PROTOCOL", SET_PROPERTY, ANS_SRB_INVALID_REQUEST},
+        {"PROTOCOL", 0x2d2824u, ANS_SRB_INVALID_REQUEST},
+        {"PROTOCOL", 0x2d2834u, ANS_SRB_INVALID_REQUEST},
+    };
+
+    fixture();
+    for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+        for (size_t k = 0; k < sizeof(lens) / sizeof(lens[0]); k++) {
+            uint8_t *b = ioctl_buf(lens[k], calls[i].signature, calls[i].code);
+            uint8_t *before = mem(lens[k], 0);
+
+            memset(b + 0x1c, 0xee, lens[k] - 0x1c);
+            memcpy(before, b, lens[k]);
+            CHECK(ioctl_status(0, true, b, lens[k]) == calls[i].srb &&
+                  memcmp(b, before, lens[k]) == 0);
+            free(before);
+            free(b);
+        }
+    }
+}
+
+/* Without directives (OACS bit 5 clear, as the M4), LUN FFh has no namespace either. */
+static void test_proto_streams(void)
+{
+    uint8_t *b;
+
+    for (uint32_t rich = 0; rich < 2; rich++) {
+        if (rich)
+            fixture_rich();
+        else
+            fixture();
+        /* open: LUN FFh or no namespace before the length; the signature is not looked at */
+        b = ioctl_buf(0x4c, "XXXXXXXX", STREAMS_OPEN);
+        set32(b + 0x1c, 1);
+        CHECK(ioctl_status(0xff, false, b, 0x4c) == ANS_SRB_INVALID_LUN);
+        CHECK(ioctl_status(0xff, false, b, 0x20) == ANS_SRB_INVALID_LUN);
+        CHECK(ioctl_status(3, false, b, 0x4c) == ANS_SRB_INVALID_LUN);
+        CHECK(ioctl_status(3, false, b, 0x1c) == ANS_SRB_INVALID_LUN);
+        CHECK(ioctl_status(0, true, b, 0x1c) == ANS_SRB_INVALID_REQUEST);
+        CHECK(ioctl_status(0, true, b, 0x23) == ANS_SRB_INVALID_REQUEST);
+        CHECK(ioctl_status(0, true, b, 0x4c) == ANS_SRB_ERROR);
+        set32(b + 0x1c, 2);
+        CHECK(ioctl_status(0, true, b, 0x4c) == ANS_SRB_INVALID_REQUEST);
+        free(b);
+        for (uint32_t len = 0x24; len < 0x4c; len++) { /* how big the answer is */
+            b = ioctl_buf(len, "XXXXXXXX", STREAMS_OPEN);
+            memset(b + 0x1c, 0xee, len - 0x1c);
+            CHECK(ioctl_status(1, true, b, len) == ANS_SRB_DATA_OVERRUN && get32(b + 0x18) == 8 &&
+                  get32(b + 0x1c) == 1 && get32(b + 0x20) == 0x30 &&
+                  all_are(b + 0x24, len - 0x24, 0xee));
+            free(b);
+        }
+        /* query: 24h bytes, then LUN FFh; else refused with Length 0, a namespace or not */
+        b = ioctl_buf(0x24, "XXXXXXXX", STREAMS_QUERY);
+        CHECK(ioctl_status(0xff, false, b, 0x23) == ANS_SRB_BAD_SRB_BLOCK_LENGTH);
+        CHECK(ioctl_status(0, true, b, 0x23) == ANS_SRB_BAD_SRB_BLOCK_LENGTH);
+        CHECK(ioctl_status(0xff, false, b, 0x24) == ANS_SRB_INVALID_LUN);
+        CHECK(get32(b + 0x18) == 8);
+        CHECK(ioctl_status(0, true, b, 0x24) == ANS_SRB_INVALID_REQUEST && get32(b + 0x18) == 0);
+        set32(b + 0x18, 8);
+        CHECK(ioctl_status(3, false, b, 0x24) == ANS_SRB_INVALID_REQUEST && get32(b + 0x18) == 0);
+        free(b);
+        /* parameters: 28h bytes, the header, then LUN FFh; else refused with Length 0 */
+        b = ioctl_buf(0x28, "XXXXXXXX", STREAMS_PARAMS);
+        set32(b + 0x1c, 1);
+        set32(b + 0x20, 0x0c);
+        CHECK(ioctl_status(0xff, false, b, 0x27) == ANS_SRB_BAD_SRB_BLOCK_LENGTH);
+        CHECK(ioctl_status(0, true, b, 0x27) == ANS_SRB_BAD_SRB_BLOCK_LENGTH);
+        CHECK(ioctl_status(0xff, false, b, 0x28) == ANS_SRB_INVALID_LUN);
+        CHECK(ioctl_status(0, true, b, 0x28) == ANS_SRB_INVALID_REQUEST && get32(b + 0x18) == 0);
+        set32(b + 0x20, 0x0b);
+        CHECK(ioctl_status(0xff, false, b, 0x28) == ANS_SRB_INVALID_REQUEST);
+        set32(b + 0x20, 0x0c);
+        set32(b + 0x1c, 0);
+        CHECK(ioctl_status(0xff, false, b, 0x28) == ANS_SRB_INVALID_REQUEST);
+        CHECK(ioctl_status(2, true, b, 0x28) == ANS_SRB_INVALID_REQUEST);
+        free(b);
+    }
+    fixture();
 }
 
 /* ------------------------------------------------------------------------------- */
@@ -3891,20 +4631,62 @@ static void test_proto_firmware_activate(void)
     b = activated(0x40000000u, 0, 0, &r, &len); /* CA 0 */
     CHECK(fw_answered(&r, b, ANS_SRB_SUCCESS, 0) && !r.reset_controller);
     free(b);
-    b = activated(0x10000000u, 0, 0, &r, &len); /* CA 3 */
-    CHECK(fw_answered(&r, b, ANS_SRB_SUCCESS, 0) && !r.reset_controller);
+    /* CA 3, asked for by flag bit 28: reset all the same without FRMW bit 4 (RE-B 1.13) */
+    b = activated(0x10000000u, 0, 0, &r, &len);
+    CHECK(fw_answered(&r, b, ANS_SRB_SUCCESS, 0) && r.reset_controller);
+    /* the reset did not bring the controller up (0x1ce50) */
+    ans_proto_reset_failed(b, len);
+    CHECK(get32(b + 0x14) == 0x20);
     free(b);
+    b = ioctl_buf(0x34, "FIRMWARE", MINIPORT_FIRMWARE);
+    set32(b + 0x14, RC_MARK);
+    ans_proto_reset_failed(b, 0x33); /* no firmware request */
+    CHECK(get32(b + 0x14) == RC_MARK);
+    ans_proto_reset_failed(b, 0x34);
+    CHECK(get32(b + 0x14) == 0x20);
+    ans_proto_reset_failed(NULL, 0);
+    free(b);
+    g_info.frmw = 0x12; /* with it no reset after a success, whatever CA was ... */
+    for (uint32_t i = 0; i < 5; i++) {
+        b = activated(flags[i], 0, 0, &r, &len);
+        CHECK(fw_answered(&r, b, ANS_SRB_SUCCESS, 0) && !r.reset_controller);
+        free(b);
+    }
+    b = activated(0, 0x109, 0, &r, &len); /* ... but the second try's */
+    CHECK(fw_answered(&r, b, ANS_SRB_SUCCESS, 0) && r.reset_controller);
+    free(b);
+    b = activated(0, 0x111, 0, &r, &len);
+    CHECK(fw_answered(&r, b, ANS_SRB_SUCCESS, 0) && r.reset_controller);
+    free(b);
+    fixture();
     b = activated(0, 0x107, 0, &r, &len);
     CHECK(fw_answered(&r, b, ANS_SRB_ERROR, 7) && !r.reset_controller);
     free(b);
     b = activated(0, 0x10b, 0, &r, &len);
     CHECK(fw_answered(&r, b, ANS_SRB_SUCCESS, 0x20) && !r.reset_controller);
     free(b);
+    /* a subsystem reset: without CAP.NSSRS that fails at once (RE-B 1.3) */
+    b = activated(0, 0x110, 0, &r, &len);
+    CHECK(fw_answered(&r, b, ANS_SRB_SUCCESS, 0x20) && !r.reset_controller);
+    free(b);
+    b = activated(0, 0x4110, 0, &r, &len);
+    CHECK(fw_answered(&r, b, ANS_SRB_SUCCESS, 0x20) && !r.reset_controller);
+    free(b);
+    g_info.cap = ~(1ull << 36);
+    b = activated(0, 0x110, 0, &r, &len);
+    CHECK(fw_answered(&r, b, ANS_SRB_SUCCESS, 0x20) && !r.reset_controller);
+    free(b);
+    g_info.cap = 1ull << 36;
     b = activated(0, 0x110, 0, &r, &len);
     CHECK(fw_answered(&r, b, ANS_SRB_SUCCESS, 0) && r.reset_controller);
     free(b);
+    g_info.cap = 0;
+    /* a controller reset needs nothing */
     b = activated(0, 0x111, 0, &r, &len);
-    CHECK(answered(&r, ANS_SRB_SUCCESS) && r.reset_controller);
+    CHECK(fw_answered(&r, b, ANS_SRB_SUCCESS, 0) && r.reset_controller);
+    free(b);
+    b = activated(0, 0x7911, 0, &r, &len); /* with CRD, More and DNR */
+    CHECK(fw_answered(&r, b, ANS_SRB_SUCCESS, 0) && r.reset_controller);
     free(b);
     b = activated(0, 0x106, 0, &r, &len);
     CHECK(fw_answered(&r, b, ANS_SRB_ERROR, 6));
@@ -4032,6 +4814,7 @@ static void test_proto_command(void)
           !r.cmd.to_device && get32(b + 0x10) == 0);
     d = pattern(0x1000, 29);
     c = done_with(0, 0x1234, 0x5678);
+    set32(b + 0x14, RC_MARK); /* ErrorCode: 0 with the success (0x20938, RE-D 1.6) */
     pc_done(b, len, &c, d, &r);
     CHECK(pc_status(&r, b, 1) && get32(b + 0x40) == 0x1234 && get32(b + 0x44) == 0x5678 &&
           memcmp(b + PC_DATA, d, 0x1000) == 0 && get32(b + 0x14) == 0);
@@ -4091,6 +4874,15 @@ static void test_proto_command(void)
     pc_done(b, len, &c, d, &r);
     CHECK(pc_status(&r, b, 2) && get32(b + 0x14) == 0x503);
     c.phase = 0;
+    /* CRD, More and DNR alone are none (0xc3fc) */
+    for (uint32_t i = 0; i < 5; i++) {
+        struct ans_completion s = done_with(g_bits[i], 0, 0);
+
+        set32(b + 0x14, RC_MARK);
+        pc_run(&g_ns[0], 1, b, len, &r);
+        pc_done(b, len, &s, d, &r);
+        CHECK(pc_status(&r, b, 1) && get32(b + 0x14) == 0 && memcmp(b + PC_DATA, d, 0x200) == 0);
+    }
     free(b);
     /* ... and the error information log when there is room for it */
     b = pc_buf(0x240, 0x02, 2, &len);
@@ -4103,6 +4895,13 @@ static void test_proto_command(void)
     {
         uint8_t *e = pattern(64, 41);
         struct ans_completion ok = done_with(0, 0, 0);
+        pc_done(b, len, &ok, e, &r);
+        CHECK(pc_status(&r, b, 2) && memcmp(b + PC_DATA, e, 64) == 0);
+        /* with DNR it was read (0xc3fc) */
+        memset(b + PC_DATA, 0, 64);
+        pc_run(&g_ns[0], 1, b, len, &r);
+        pc_done(b, len, &c, d, &r);
+        ok.status = 0x4000;
         pc_done(b, len, &ok, e, &r);
         CHECK(pc_status(&r, b, 2) && memcmp(b + PC_DATA, e, 64) == 0);
         /* the log not read: still SUCCESS, nothing copied */
@@ -4252,19 +5051,77 @@ static void test_proto_command(void)
     free(b);
 }
 
+/* The request in b on LUN 0, every command of it ended with status: SUCCESS at the end? */
+static bool proto_good(uint8_t *b, uint32_t len, int status)
+{
+    struct ans_proto_reply r;
+    uint32_t steps = 0;
+
+    proto_lun(0, b, len, &r);
+    for (; !r.complete && steps < 24; steps++)
+        proto_end(0, false, b, len, status, 0, &r);
+    return steps > 0 && r.srb_status == ANS_SRB_SUCCESS;
+}
+
+/* Success: SCT 0 and SC 0, whatever CRD, More and DNR say (stornvme 0xc3fc, RE-D 2.2). */
+static void test_proto_status_bits(void)
+{
+    uint32_t len;
+    uint8_t *b;
+
+    fixture();
+    for (uint32_t i = 0; i < 5; i++) {
+        b = query(1, 0x01, 0, 0x1000, &len);
+        CHECK(proto_good(b, len, g_bits[i]) && get32(b + 0x38) == 0x1000);
+        free(b);
+        b = query(2, 0x02, 0, 0x200, &len);
+        CHECK(proto_good(b, len, g_bits[i]) && get32(b + 0x38) == 0x200);
+        free(b);
+        b = query(3, 0x06, 0, 0, &len);
+        CHECK(proto_good(b, len, g_bits[i]) && get32(b + 0x3c) == 0);
+        free(b);
+        b = setproto(3, 0x81, 0, 0x10, &len);
+        CHECK(proto_good(b, len, g_bits[i]) && get32(b + 0x38) == 0x10);
+        free(b);
+        b = ioctl_buf(0x34 + 9 * 16, "TEMPERAT", QUERY_PROPERTY);
+        CHECK(proto_good(b, 0x34 + 9 * 16, g_bits[i]));
+        free(b);
+        b = ioctl_buf(0x54, "ENDURINF", QUERY_PROPERTY);
+        CHECK(proto_good(b, 0x54, g_bits[i]) && get32(b + 0x24) == 0x1d);
+        free(b);
+        b = settemp(1, 0, 85, 1);
+        CHECK(proto_good(b, 0x2c, g_bits[i]));
+        free(b);
+        b = firmware_buf(1, 1, 0x20, &len);
+        set32(b + FW_DATA, 1);
+        set32(b + FW_DATA + 4, 0x10);
+        CHECK(proto_good(b, len, g_bits[i]) && get32(b + 0x14) == 0);
+        free(b);
+        b = download(1, 0x18, 0, 0x1000, 0x1000, &len);
+        CHECK(proto_good(b, len, g_bits[i]) && get32(b + 0x14) == 0);
+        free(b);
+        b = activate(0, 1, 0x0c, &len);
+        CHECK(proto_good(b, len, g_bits[i]) && get32(b + 0x14) == 0);
+        free(b);
+    }
+}
+
 /* Random requests built mostly right, then damaged here and there. */
 static void test_proto_fuzz(void)
 {
-    static const int statuses[8] = {0, 0, 0, 0x002, 0x106, 0x10b, 0x110, 0x206};
+    static const int statuses[9] = {0, 0, 0, 0x002, 0x106, 0x10b, 0x110, 0x206, 0x6000};
 
     g_slack = SLACK;
     for (uint32_t it = 0; it < 30000; it++) {
-        uint32_t kind = rnd() % 8, len = 0, room = 0;
+        static const uint32_t codes[4] = {QUERY_PROPERTY, STREAMS_OPEN, STREAMS_QUERY,
+                                          STREAMS_PARAMS};
+        uint32_t kind = rnd() % 9, len = 0, room = 0;
         uint32_t l = rnd() % 3;
         bool adapter = (rnd() & 3) == 0;
         struct ans_proto_reply r;
         const char *p = NULL;
         uint8_t *b = NULL;
+        bool reset = false; /* the last command ended without a completion */
 
         if (rnd() & 1)
             fixture_rich();
@@ -4306,6 +5163,12 @@ static void test_proto_fuzz(void)
                 b[FW_DATA + 8] = (uint8_t)(rnd() % 3);
                 break;
             }
+            case 8: /* QUEUEINF and the streams */
+                len = 0x1c + rnd() % 0x40;
+                b = ioctl_buf(len, "QUEUEINF", codes[rnd() % 4]);
+                for (uint32_t at = 0x1c; at + 4 <= len && at < 0x24; at += 4)
+                    set32(b + at, rnd() % 3 ? 1 : rnd() % 0x20);
+                break;
             default: { /* PROTOCOL_COMMAND */
                 uint32_t parts = rnd() % 4;
                 b = pc_buf(0x100, (uint8_t)rnd(), 1 + rnd() % 2, &len);
@@ -4328,12 +5191,12 @@ static void test_proto_fuzz(void)
             b[at] = (uint8_t)rnd();
         }
         memset(&r, 0xa5, sizeof(r));
-        if (kind >= 6)
+        if (kind == 6 || kind == 7)
             ans_proto_command(&g_ctrl, &g_ns[l], l + 1, adapter, b, len, &r);
         else
             ans_proto_ioctl(&g_ctrl, &g_ns[l], l + 1, adapter, b, len, &r);
         for (uint32_t step = 0; !r.complete; step++) {
-            struct ans_completion c = done_with(statuses[rnd() % 8], rnd() % 400, rnd());
+            struct ans_completion c = done_with(statuses[rnd() % 9], rnd() % 400, rnd());
             uint8_t *data;
 
             if (step == 24) {
@@ -4349,8 +5212,9 @@ static void test_proto_fuzz(void)
                 break;
             }
             data = pattern(r.cmd.bytes, rnd());
-            ans_proto_done(&g_ctrl, &g_ns[l], l + 1, adapter, b, len,
-                           (rnd() % 6) ? &c : NULL, data, &r);
+            reset = rnd() % 6 == 0;
+            ans_proto_done(&g_ctrl, &g_ns[l], l + 1, adapter, b, len, reset ? NULL : &c, data,
+                           &r);
             free(data);
         }
         if (!p && r.complete) {
@@ -4358,6 +5222,14 @@ static void test_proto_fuzz(void)
                 case ANS_SRB_SUCCESS: case ANS_SRB_ERROR: case ANS_SRB_INVALID_REQUEST:
                 case ANS_SRB_BAD_SRB_BLOCK_LENGTH: case ANS_SRB_ACCESS_DENIED:
                 case ANS_SRB_OPERATION_IN_PROGRESS: case 0x28:
+                    break;
+                case RESET_STATUS: /* SETPROTO, TEMPERAT, ENDURINF, SETTEMPT */
+                    if (!reset || kind < 1 || kind > 4)
+                        p = "BUS_RESET without a reset, or where stornvme says 04";
+                    break;
+                case ANS_SRB_DATA_OVERRUN: case ANS_SRB_INVALID_LUN:
+                    if (kind != 8)
+                        p = "a streams answer from another request";
                     break;
                 default:
                     p = "an SRB status stornvme does not answer with";
@@ -4768,12 +5640,17 @@ static const struct test g_tests[] = {
     {"scsi_read_write", test_scsi_read_write},
     {"scsi_unmap", test_scsi_unmap},
     {"scsi_simple", test_scsi_simple},
+    {"scsi_start_stop", test_scsi_start_stop},
+    {"scsi_reserve_in", test_scsi_reserve_in},
+    {"scsi_reserve_out", test_scsi_reserve_out},
+    {"scsi_read_buffer", test_scsi_read_buffer},
     {"scsi_mode_sense", test_scsi_mode_sense},
     {"scsi_mode_select", test_scsi_mode_select},
     {"scsi_log_sense", test_scsi_log_sense},
     {"scsi_write_buffer", test_scsi_write_buffer},
     {"scsi_sanitize", test_scsi_sanitize},
     {"scsi_security", test_scsi_security},
+    {"scsi_status_bits", test_scsi_status_bits},
     {"scsi_no_namespace", test_scsi_no_namespace},
     {"scsi_sweep", test_scsi_sweep},
     {"scsi_fuzz", test_scsi_fuzz},
@@ -4785,10 +5662,13 @@ static const struct test g_tests[] = {
     {"proto_temperature", test_proto_temperature},
     {"proto_endurance", test_proto_endurance},
     {"proto_set_temperature", test_proto_set_temperature},
+    {"proto_queues", test_proto_queues},
+    {"proto_streams", test_proto_streams},
     {"proto_firmware_info", test_proto_firmware_info},
     {"proto_firmware_download", test_proto_firmware_download},
     {"proto_firmware_activate", test_proto_firmware_activate},
     {"proto_command", test_proto_command},
+    {"proto_status_bits", test_proto_status_bits},
     {"proto_fuzz", test_proto_fuzz},
     {"resfilter", test_resfilter},
     {"dsd", test_dsd},

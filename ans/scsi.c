@@ -23,8 +23,11 @@
 #define OP_SANITIZE            0x48
 #define OP_LOG_SENSE           0x4d
 #define OP_MODE_SELECT10       0x55
+#define OP_PERSISTENT_RESERVE_IN  0x5e
+#define OP_PERSISTENT_RESERVE_OUT 0x5f
 #define OP_MODE_SENSE10        0x5a
 #define OP_READ16              0x88
+#define OP_READ_BUFFER16       0x9b
 #define OP_WRITE16             0x8a
 #define OP_VERIFY16            0x8f
 #define OP_SERVICE_ACTION_IN16 0x9e
@@ -52,7 +55,9 @@
 #define NVME_ADMIN_SANITIZE       0x84
 
 #define LOG_HEALTH   0x02
+#define FEAT_POWER   0x02
 #define FEAT_VWC     0x06
+#define FEAT_RESERVATION 0x83 /* what the host's reservation may do */
 #define FEAT_SAVE    0x80000000u /* Set Features CDW10 bit 31, SV */
 #define HEALTH_BYTES 512
 
@@ -69,6 +74,8 @@ enum step {
     STEP_SANITIZE,
     STEP_SECURITY_IN,
     STEP_SECURITY_OUT,
+    STEP_RESERVE_IN, /* PERSISTENT RESERVE IN, REPORT CAPABILITIES */
+    STEP_UNIT_POWER, /* START STOP UNIT */
 };
 
 #define MAX_TRANSFER_CAP (2u * 1024u * 1024u) /* stornvme: MDTS, at most 2 MiB */
@@ -164,6 +171,14 @@ static uint32_t copy_out(uint8_t *buf, uint32_t buf_len, const uint8_t *data, ui
     return n;
 }
 
+void ans_scsi_plain_fail(struct ans_scsi_reply *reply, uint8_t srb_status)
+{
+    reply->action = ANS_SCSI_COMPLETE;
+    reply->srb_status = srb_status;
+    reply->status = ANS_SCSI_GOOD;
+    reply->sense = false;
+}
+
 void ans_scsi_fail(struct ans_scsi_reply *reply, uint8_t srb_status, uint8_t key, uint8_t asc,
                    uint8_t ascq)
 {
@@ -257,9 +272,16 @@ static bool vwc(const struct ans_scsi_ctrl *ctrl)
     return (ctrl->info->vwc & 1) != 0;
 }
 
+/* stornvme 0x140008978: ONCS bit 2, or a limit from identify CNS 06h (DMRL) */
 static bool deallocate_supported(const struct ans_scsi_ctrl *ctrl)
 {
-    return (ctrl->info->oncs & 4) != 0;
+    return (ctrl->info->oncs & 4) != 0 || ctrl->info->dmrl != 0;
+}
+
+/* The most ranges of one dataset management command: DMRL, else the 256 of NVMe. */
+static uint32_t most_ranges(const struct ans_scsi_ctrl *ctrl)
+{
+    return ctrl->info->dmrl ? ctrl->info->dmrl : ANS_MAX_RANGES;
 }
 
 /* Whether the namespace can be read and written (stornvme NVMeIsLunValid 0x8c58). */
@@ -278,7 +300,7 @@ void ans_scsi_nvme_error(int status, struct ans_scsi_reply *reply)
     uint8_t srb = ANS_SRB_ERROR, q = ANS_SCSI_CHECK_CONDITION, key = 0, asc = 0, ascq = 0;
 
     reply->action = ANS_SCSI_COMPLETE;
-    if (status == 0) {
+    if (ans_nvme_ok(status)) {
         good(reply);
         return;
     }
@@ -332,8 +354,8 @@ void ans_scsi_nvme_error(int status, struct ans_scsi_reply *reply)
             case 0x80: /* LBA out of range */
                 key = 5; asc = 0x21;
                 break;
-            case 0x82: /* namespace not ready */
-                key = 2; asc = 0x04;
+            case 0x82: /* namespace not ready: becoming ready unless DNR (0xe6f8) */
+                key = 2; asc = 0x04; ascq = ((uint32_t)status & 0x4000) ? 0 : 0x01;
                 break;
             case 0x83:
                 q = ANS_SCSI_RESERVATION_CONFLICT;
@@ -395,11 +417,7 @@ void ans_scsi_nvme_error(int status, struct ans_scsi_reply *reply)
 
     reply->srb_status = srb;
     reply->status = q;
-    reply->sense = q != ANS_SCSI_GOOD && (key || asc || q == ANS_SCSI_CHECK_CONDITION ||
-                                          q == ANS_SCSI_TASK_ABORTED ||
-                                          q == ANS_SCSI_COMMAND_TERMINATED);
-    if (q == ANS_SCSI_RESERVATION_CONFLICT)
-        reply->sense = false;
+    reply->sense = q != ANS_SCSI_GOOD; /* a reservation conflict too: 0/00/00 (0xe748) */
     reply->sense_key = key;
     reply->asc = asc;
     reply->ascq = ascq;
@@ -415,7 +433,7 @@ static bool admin_failed(const struct ans_completion *cqe, struct ans_scsi_reply
         reply->sense = false;
         return true;
     }
-    if (cqe->status) {
+    if (!ans_nvme_ok(cqe->status)) {
         ans_scsi_nvme_error(cqe->status, reply);
         return true;
     }
@@ -460,6 +478,19 @@ static uint32_t serial_string(const struct ans_scsi_ctrl *ctrl, const struct ans
     return n; /* 30 */
 }
 
+/* The last four printable characters of the firmware revision, blanks left out (0x1cb10). */
+static void put_revision(uint8_t *field, const char *firmware)
+{
+    char s[9];
+    uint32_t n = 0;
+
+    for (uint32_t i = 0; firmware[i] && i < 8; i++)
+        if (firmware[i] > 0x20 && firmware[i] < 0x7f)
+            s[n++] = firmware[i];
+    s[n] = '\0';
+    put_ascii(field, 4, n > 4 ? s + n - 4 : s);
+}
+
 static void inquiry(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *ns, uint32_t nsid,
                     const uint8_t *cdb, uint8_t *buf, uint32_t buf_len,
                     struct ans_scsi_reply *reply)
@@ -485,7 +516,7 @@ static void inquiry(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *ns, u
         d[7] = 0x02;            /* CmdQue */
         put_ascii(d + 8, 8, "NVMe");
         put_ascii(d + 16, 16, ctrl->info->model);
-        put_ascii(d + 32, 4, ctrl->info->firmware);
+        put_revision(d + 32, ctrl->info->firmware);
         if (ctrl->info->oacs & 1)
             put_be16(d + 58, 0xffc0); /* IEEE 1667 */
         copy_out(buf, buf_len, d, 0x3c);
@@ -565,8 +596,9 @@ static void inquiry(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *ns, u
                 }
                 put_be32(b0 + 8, max_xfer(ctrl) / bs);
                 if (deallocate_supported(ctrl)) {
-                    put_be32(b0 + 20, (uint32_t)((64ull << 30) / bs));
-                    put_be32(b0 + 24, ANS_MAX_RANGES);
+                    uint64_t lbas = ctrl->info->dmsl ? ctrl->info->dmsl : (64ull << 30) / bs;
+                    put_be32(b0 + 20, lbas > 0xffffffffull ? 0xffffffffu : (uint32_t)lbas);
+                    put_be32(b0 + 24, most_ranges(ctrl));
                     if (ns->nsfeat & 0x10) {
                         put_be32(b0 + 28, (uint32_t)ns->npdg + 1);
                         put_be32(b0 + 32, 0x80000000u | ((uint32_t)ns->npda + 1));
@@ -652,33 +684,34 @@ static void read_capacity(const struct ans_ns *ns, const uint8_t *cdb, uint32_t 
 }
 
 /*
- * As stornvme lays it out: one entry for every namespace number up to the highest that is
- * a LUN, each at its number's place; the places of numbers that are not LUNs stay zero.
+ * As stornvme lays it out (0x22cb8): one entry for every namespace number up to the highest
+ * that is a LUN, each at its number's place; the places of numbers that are not LUNs, and
+ * bytes 4-7 of the header, keep what the caller had there.
  */
 static void report_luns(const struct ans_scsi_ctrl *ctrl, uint8_t *buf, uint32_t buf_len,
                         struct ans_scsi_reply *reply)
 {
     uint32_t list = ctrl->nluns ? 8 * ((uint32_t)ctrl->luns[ctrl->nluns - 1] + 1) : 0;
-    uint8_t head[8];
 
-    zero(head, sizeof(head));
-    put_be32(head, list);
     if (!buf || buf_len < 8 + list) {
         /* the list length only: Storport asks again with a bigger buffer */
-        uint32_t n = copy_out(buf, buf_len, head, 8);
-        reply->action = ANS_SCSI_COMPLETE;
-        reply->srb_status = ANS_SRB_DATA_OVERRUN;
-        reply->status = ANS_SCSI_GOOD;
-        reply->sense = false;
-        reply->set_length = true;
-        reply->length = n;
+        ans_scsi_plain_fail(reply, ANS_SRB_DATA_OVERRUN);
+        if (buf && buf_len >= 4)
+            put_be32(buf, list);
         return;
     }
-    copy_out(buf, buf_len, head, 8);
-    zero(buf + 8, list);
-    for (uint32_t i = 0; i < ctrl->nluns; i++)
-        buf[8 + 8 * (uint32_t)ctrl->luns[i] + 1] = ctrl->luns[i]; /* peripheral: 00 LL */
-    good_length(reply, 8 + list);
+    /* bytes 4-7 and the places of numbers that are not LUNs are left as they are */
+    put_be32(buf, list);
+    for (uint32_t i = 0; i < ctrl->nluns; i++) {
+        uint8_t lun = ctrl->luns[i];
+        uint8_t *e = buf + 8 + 8 * (uint32_t)lun;
+
+        if (ctrl->state && (ctrl->state->hidden[lun / 8] >> (lun % 8) & 1))
+            continue; /* not active (0x1e460); it still answers everything else */
+        zero(e, 8);
+        e[1] = lun; /* peripheral: 00 LL */
+    }
+    good(reply); /* the transfer length stays */
 }
 
 /* ------------------------------------------------------------------------------- */
@@ -748,6 +781,14 @@ static void mode_select(const struct ans_scsi_ctrl *ctrl, const uint8_t *cdb, ui
     if (left < 12 || (buf[at] & 0x3f) != 0x08 || buf[at + 1] != 0x0a || !vwc(ctrl)) {
         refuse(reply, ANS_SRB_INVALID_REQUEST, ASC_INVALID_FIELD_CDB);
         return;
+    }
+    /*
+     * Kept when the command is built, whatever comes of it, as stornvme (0x22884): set
+     * again at each later start when the controller cannot save it.
+     */
+    if (ctrl->state) {
+        ctrl->state->wce_set = true;
+        ctrl->state->wce_on = ((buf[at + 2] >> 2) & 1) != 0;
     }
     /* SV as stornvme sets it: when the controller said the feature can be saved */
     admin(reply, STEP_MODE_SELECT, NVME_ADMIN_SET_FEATURES, 0,
@@ -859,7 +900,7 @@ static void fw_commit_done(const struct ans_info *info, const uint8_t *cdb,
     uint32_t sc = (uint32_t)cqe->status & 0xff, sct = ((uint32_t)cqe->status >> 8) & 7;
     uint32_t ca = (reply->admin.cmd.cdw10 >> 3) & 7;
 
-    if (cqe->status == 0) {
+    if (ans_nvme_ok(cqe->status)) {
         good(reply);
         reply->reset_controller = ca != 3;
         return;
@@ -870,7 +911,8 @@ static void fw_commit_done(const struct ans_info *info, const uint8_t *cdb,
     }
     if (sct == 1 && (sc == 0x10 || sc == 0x11)) { /* requires a subsystem or controller reset */
         good(reply);
-        reply->reset_controller = true;
+        /* a subsystem reset needs CAP.NSSRS: without it there is none (0x17098) */
+        reply->reset_controller = sc == 0x11 || ((info->cap >> 36) & 1) != 0;
         return;
     }
     if (sct == 1 && sc != 0x07 && ca == 3 && reply->admin.step == STEP_FW_COMMIT) {
@@ -879,11 +921,7 @@ static void fw_commit_done(const struct ans_info *info, const uint8_t *cdb,
               0, 0);
         return;
     }
-    (void)info;
-    reply->action = ANS_SCSI_COMPLETE;
-    reply->srb_status = ANS_SRB_ERROR;
-    reply->status = ANS_SCSI_GOOD;
-    reply->sense = false;
+    ans_scsi_plain_fail(reply, ANS_SRB_ERROR);
 }
 
 /* ------------------------------------------------------------------------------- */
@@ -940,17 +978,144 @@ static void security(const struct ans_scsi_ctrl *ctrl, const uint8_t *cdb, uint3
 }
 
 /* ------------------------------------------------------------------------------- */
+/* START STOP UNIT (0xa1e0), PERSISTENT RESERVE IN/OUT (0x22920, 0x22a40), READ BUFFER(16) */
+
+/*
+ * The unit is the controller: its power state is set with the last LUN's STOP and the next
+ * START. Only IMMED and START are looked at.
+ */
+static void start_stop(const struct ans_scsi_ctrl *ctrl, const uint8_t *cdb,
+                       struct ans_scsi_reply *reply)
+{
+    struct ans_scsi_state *st = ctrl->state;
+
+    if (cdb[1] & 1) { /* IMMED, as the class driver's power-down STOP has it */
+        refuse(reply, ANS_SRB_INVALID_REQUEST, ASC_INVALID_FIELD_CDB);
+        return;
+    }
+    if (cdb[4] & 1) {
+        if (!st || st->unit_started) {
+            good(reply);
+            return;
+        }
+        st->unit_started = true;
+        st->unit_stops = 0;
+        admin(reply, STEP_UNIT_POWER, NVME_ADMIN_SET_FEATURES, 0, FEAT_POWER, 0, 0);
+        return;
+    }
+    if (!st || ++st->unit_stops < ctrl->nluns) {
+        good(reply);
+        return;
+    }
+    st->unit_started = false;
+    admin(reply, STEP_UNIT_POWER, NVME_ADMIN_SET_FEATURES, 0, FEAT_POWER, ctrl->info->npss, 0);
+}
+
+/*
+ * REPORT CAPABILITIES is answered without looking at ONCS or RESCAP, from the namespace's
+ * RESCAP and Get Features 83h, whatever that answers (0x1ed20); the other service actions
+ * need reservations, which no Apple controller has.
+ */
+static void reserve_in(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *ns, uint32_t nsid,
+                       const uint8_t *cdb, uint8_t *buf, uint32_t buf_len,
+                       struct ans_scsi_reply *reply)
+{
+    uint32_t alloc = be16(cdb + 7);
+    uint8_t sa = cdb[1] & 0x1f;
+
+    if (buf_len < alloc) {
+        ans_scsi_plain_fail(reply, ANS_SRB_INVALID_REQUEST);
+        return;
+    }
+    if (sa == 2) {
+        if (alloc < 8 || !buf) {
+            ans_scsi_plain_fail(reply, ANS_SRB_INVALID_REQUEST);
+            return;
+        }
+        admin(reply, STEP_RESERVE_IN, NVME_ADMIN_GET_FEATURES, nsid, FEAT_RESERVATION, 0, 0);
+        return;
+    }
+    (void)ns;
+    if ((ctrl->info->oncs & 0x20) && sa != 0 && sa != 1 && sa != 3)
+        refuse(reply, ANS_SRB_INVALID_REQUEST, ASC_INVALID_FIELD_CDB);
+    else
+        ans_scsi_plain_fail(reply, ANS_SRB_INVALID_REQUEST); /* no reservations here */
+}
+
+static void reserve_in_done(const struct ans_ns *ns, uint8_t *buf, uint32_t buf_len,
+                            const struct ans_completion *cqe, struct ans_scsi_reply *reply)
+{
+    uint8_t rescap = ns ? ns->rescap : 0;
+
+    if (!cqe) {
+        ans_scsi_plain_fail(reply, ANS_SRB_ERROR);
+        return;
+    }
+    if (!ans_nvme_ok(cqe->status)) {
+        /* what the error made of the request stays; the status is set to success over it */
+        ans_scsi_nvme_error(cqe->status, reply);
+        reply->srb_status = ANS_SRB_SUCCESS;
+        reply->plain_success = true;
+    } else {
+        good(reply);
+    }
+    if (!buf || buf_len < 6)
+        return;
+    buf[0] = 0x00;
+    buf[1] = 0x08;
+    buf[2] = (uint8_t)((buf[2] & 0x62) | 0x04 | (rescap & 1));
+    buf[3] = (uint8_t)((buf[3] & 0x0e) | 0x80 | (cqe->result & 1));
+    buf[4] = (uint8_t)((buf[4] & 0x15) | ((rescap >> 1 & 1) << 1) | ((rescap >> 2 & 1) << 3) |
+                       ((rescap >> 3 & 1) << 5) | ((rescap >> 4 & 1) << 6) |
+                       ((rescap >> 5 & 1) << 7));
+    buf[5] = (uint8_t)((buf[5] & 0xfe) | (rescap >> 6 & 1));
+}
+
+static void reserve_out(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *ns,
+                        const uint8_t *cdb, const uint8_t *buf, uint32_t buf_len,
+                        struct ans_scsi_reply *reply)
+{
+    uint8_t type = cdb[2] & 0x0f, sa = cdb[1] & 0x1f;
+    bool known_type = type == 1 || type == 3 || (type >= 5 && type <= 8);
+
+    (void)buf;
+    (void)buf_len;
+    if (!known_type && (sa == 1 || sa == 2 || sa == 4 || sa == 5)) {
+        ans_scsi_plain_fail(reply, ANS_SRB_INVALID_REQUEST);
+        return;
+    }
+    if (!(ctrl->info->oncs & 0x20) || !ns || !ns->rescap) {
+        refuse(reply, ANS_SRB_INVALID_REQUEST, ASC_INVALID_FIELD_CDB);
+        return;
+    }
+    /* reservations, which no Apple controller has */
+    refuse(reply, ANS_SRB_INVALID_REQUEST, ASC_INVALID_FIELD_CDB);
+}
+
+/* Telemetry (mode 1Ch) only, with the log pages this controller does not have (LPA bit 3). */
+static void read_buffer16(const struct ans_scsi_ctrl *ctrl, const uint8_t *cdb,
+                          const uint8_t *buf, uint32_t buf_len, struct ans_scsi_reply *reply)
+{
+    if ((cdb[1] & 0x1f) == 0x1c && cdb[14] == 0 && (!buf || buf_len < 0x30)) {
+        ans_scsi_plain_fail(reply, ANS_SRB_BAD_SRB_BLOCK_LENGTH);
+        return;
+    }
+    (void)ctrl;
+    ans_scsi_plain_fail(reply, ANS_SRB_INVALID_REQUEST);
+}
+
+/* ------------------------------------------------------------------------------- */
 /* READ, WRITE (0x97a0), UNMAP (0xaee0)                                              */
 
 /*
  * stornvme's checks (0x97a0), no others: the CDB's length, its TRANSFER LENGTH and whether
  * the SRB's direction is the opcode's are not looked at (user's decision, findings/0092).
  */
-static void read_write(const struct ans_ns *ns, const uint8_t *cdb, uint32_t srb_flags,
-                       uint32_t buf_len, struct ans_scsi_reply *reply)
+static void read_write(const struct ans_ns *ns, const uint8_t *cdb, uint32_t cdb_len,
+                       uint32_t srb_flags, uint32_t buf_len, struct ans_scsi_reply *reply)
 {
     bool write = cdb[0] == OP_WRITE10 || cdb[0] == OP_WRITE16;
-    bool sixteen = cdb[0] == OP_READ16 || cdb[0] == OP_WRITE16;
+    bool sixteen = cdb_len == 16; /* not the opcode */
 
     if (ns->block_size == 0 || ns->blocks == 0 ||
         !(srb_flags & (ANS_SRB_FLAGS_DATA_IN | ANS_SRB_FLAGS_DATA_OUT)) || buf_len == 0 ||
@@ -976,8 +1141,7 @@ static void read_write(const struct ans_ns *ns, const uint8_t *cdb, uint32_t srb
 /*
  * As stornvme (sub_14000aee0, findings/0092): every descriptor becomes a range as it is,
  * those of no blocks and those past the namespace's end too (the controller answers);
- * none is sent as well (NR FFh). DMRL, an NVMe 2.0 field, is not read: without it the
- * limit is 256.
+ * none is sent as well (NR FFh). The limit is DMRL of identify CNS 06h, 256 without it.
  */
 static void unmap(const struct ans_scsi_ctrl *ctrl, const uint8_t *cdb, const uint8_t *buf,
                   uint32_t buf_len, struct ans_range *ranges, uint32_t max_ranges,
@@ -998,7 +1162,7 @@ static void unmap(const struct ans_scsi_ctrl *ctrl, const uint8_t *cdb, const ui
      * stornvme reads the descriptors without looking where the parameters end
      * (0x14000b270); so does this (user's decision, findings/0092).
      */
-    if (n > ANS_MAX_RANGES || n > max_ranges) {
+    if (n > most_ranges(ctrl) || n > max_ranges) {
         refuse(reply, ANS_SRB_BAD_SRB_BLOCK_LENGTH, ASC_INVALID_FIELD_CDB);
         return;
     }
@@ -1022,6 +1186,7 @@ static void reply_init(struct ans_scsi_reply *reply, uint8_t op)
     reply->status = ANS_SCSI_GOOD;
     reply->sense = false;
     reply->sense_key = reply->asc = reply->ascq = 0;
+    reply->plain_success = false;
     reply->set_length = false;
     reply->length = 0;
     reply->lba = 0;
@@ -1075,8 +1240,19 @@ void ans_scsi_execute(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *ns,
         case OP_TEST_UNIT_READY:
         case OP_VERIFY10:
         case OP_VERIFY16:
-        case OP_START_STOP_UNIT: /* power states are not used (findings/0092) */
             good(reply);
+            return;
+        case OP_START_STOP_UNIT:
+            start_stop(ctrl, cdb, reply);
+            return;
+        case OP_PERSISTENT_RESERVE_IN:
+            reserve_in(ctrl, ns, nsid, cdb, buf, buf_len, reply);
+            return;
+        case OP_PERSISTENT_RESERVE_OUT:
+            reserve_out(ctrl, ns, cdb, buf, buf_len, reply);
+            return;
+        case OP_READ_BUFFER16:
+            read_buffer16(ctrl, cdb, buf, buf_len, reply);
             return;
         case OP_INQUIRY:
             inquiry(ctrl, ns, nsid, cdb, buf, buf_len, reply);
@@ -1089,7 +1265,7 @@ void ans_scsi_execute(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *ns,
         case OP_READ16:
         case OP_WRITE10:
         case OP_WRITE16:
-            read_write(ns, cdb, srb_flags, buf_len, reply);
+            read_write(ns, cdb, cdb_len, srb_flags, buf_len, reply);
             return;
         case OP_SYNCHRONIZE_CACHE10:
             if (vwc(ctrl))
@@ -1135,7 +1311,6 @@ void ans_scsi_admin_done(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *
 {
     uint8_t padded[16];
 
-    (void)ns;
     (void)nsid;
     if (!cdb || cdb_len == 0) {
         reply->action = ANS_SCSI_COMPLETE;
@@ -1171,7 +1346,11 @@ void ans_scsi_admin_done(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *
         case STEP_SECURITY_IN:
             if (admin_failed(cqe, reply))
                 return;
-            good_length(reply, copy_out(buf, buf_len, data, reply->admin.bytes));
+            copy_out(buf, buf_len, data, reply->admin.bytes);
+            good(reply); /* the transfer length stays */
+            return;
+        case STEP_RESERVE_IN:
+            reserve_in_done(ns, buf, buf_len, cqe, reply);
             return;
         case STEP_FW_COMMIT:
         case STEP_FW_COMMIT_RETRY:
@@ -1181,9 +1360,20 @@ void ans_scsi_admin_done(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *
             }
             fw_commit_done(ctrl->info, cdb, cqe, reply);
             return;
-        case STEP_MODE_SELECT:
-        case STEP_FW_DOWNLOAD:
         case STEP_SANITIZE:
+            if (admin_failed(cqe, reply)) {
+                /* Sanitize has a completion of its own (0x1f7b0), Format NVM has not */
+                if (reply->admin.cmd.opcode == NVME_ADMIN_SANITIZE)
+                    ans_scsi_plain_fail(reply, cqe && ((uint32_t)cqe->status & 0xff) == 0x1d
+                                                   ? ANS_SRB_BUSY
+                                                   : ANS_SRB_ERROR);
+                return;
+            }
+            good(reply);
+            return;
+        case STEP_MODE_SELECT:
+        case STEP_UNIT_POWER:
+        case STEP_FW_DOWNLOAD:
         case STEP_SECURITY_OUT:
         default:
             if (admin_failed(cqe, reply))

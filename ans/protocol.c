@@ -17,6 +17,9 @@
 #define CODE_QUERY_PROPERTY 0x2d1400u /* IOCTL_STORAGE_QUERY_PROPERTY */
 #define CODE_SET_PROPERTY   0x2d93fcu /* IOCTL_STORAGE_SET_PROPERTY */
 #define CODE_SET_TEMP       0x2dd200u /* IOCTL_STORAGE_SET_TEMPERATURE_THRESHOLD */
+#define CODE_STREAMS_OPEN   0x2d2828u /* the streams codes: their signature is not looked at */
+#define CODE_STREAMS_QUERY  0x2d282cu
+#define CODE_STREAMS_PARAMS 0x2d2830u
 #define CODE_FIRMWARE       0x1b0780u /* IOCTL_SCSI_MINIPORT_FIRMWARE */
 
 /* STORAGE_PROTOCOL_SPECIFIC_DATA, from the start of the buffer */
@@ -97,6 +100,7 @@
 #define RC_INVALID_IMAGE   0x07
 #define RC_CONTROLLER_ERROR 0x10
 #define RC_POWER_CYCLE     0x20
+#define SRB_BUS_RESET      0x0e /* SRB_STATUS_BUS_RESET: a reset ended the request */
 
 /* STORAGE_TEMPERATURE_DATA_DESCRIPTOR at 0x1c, its entries from 0x34, 16 bytes each */
 #define T_VERSION  0x1c
@@ -232,6 +236,12 @@ static uint32_t fw_granularity(const struct ans_info *info)
     return (uint32_t)info->fwug * 4096u;
 }
 
+/* Whether the command did not end, or ended with an error. */
+static bool failed(const struct ans_completion *cqe)
+{
+    return !cqe || !ans_nvme_ok(cqe->status);
+}
+
 /* The SRB status of a failed NVMe command, as stornvme maps it (no sense here). */
 static uint8_t mapped(int status)
 {
@@ -267,16 +277,13 @@ static void query_identify(const struct ans_scsi_ctrl *ctrl, uint32_t lun_nsid, 
     uint32_t nsid;
 
     (void)ctrl;
-    if (rd32(buf + PS_DATALENGTH) < 0x1000) {
-        answer(reply, ANS_SRB_BAD_SRB_BLOCK_LENGTH);
-        return;
-    }
+    /* the CNS and the namespace before the length (0x140021700); namespace 0 only from a LUN */
     switch (cns) {
         case 0x00:
         case 0x03:
         case 0x05:
             nsid = adapter ? sub : lun_nsid;
-            if (nsid == 0) {
+            if (adapter && nsid == 0) {
                 answer(reply, ANS_SRB_INVALID_REQUEST);
                 return;
             }
@@ -291,6 +298,10 @@ static void query_identify(const struct ans_scsi_ctrl *ctrl, uint32_t lun_nsid, 
         default: /* 17h needs CTRATT bit 9, which this driver does not report */
             answer(reply, ANS_SRB_INVALID_REQUEST);
             return;
+    }
+    if (rd32(buf + PS_DATALENGTH) < 0x1000) {
+        answer(reply, ANS_SRB_BAD_SRB_BLOCK_LENGTH);
+        return;
     }
     command(reply, P_DATA, OP_IDENTIFY, nsid, cns, 0, 0x1000,
             PS_BASE + rd32(buf + PS_DATAOFFSET), false);
@@ -663,6 +674,11 @@ static void endurance(const struct ans_ns *ns, uint8_t *buf, uint32_t len,
         answer(reply, ANS_SRB_SUCCESS);
         return;
     }
+    /* zeroed and filled in at the start, the length only when it ends (0x1b250) */
+    zero(buf + 0x1c, len - 0x1c);
+    wr32(buf + 0x1c, 0x38);
+    wr32(buf + 0x20, 0x38);
+    wr32(buf + IOC_LENGTH, 0);
     /* the namespace's endurance group as the log's LSI, as stornvme (0x14001b1c8) */
     command(reply, P_ENDURANCE, OP_GET_LOG_PAGE, 0xffffffffu, 0x09 | (0x7fu << 16),
             ns ? (uint32_t)ns->endgid << 16 : 0, 512, 0, false);
@@ -841,17 +857,23 @@ static void firmware_info(const struct ans_scsi_ctrl *ctrl, uint8_t *buf, const 
 }
 
 /* How an activation ended (stornvme 0x1cb90). */
-static void firmware_activated(const struct ans_completion *cqe, uint8_t *buf,
-                               struct ans_proto_reply *reply)
+static void firmware_activated(const struct ans_scsi_ctrl *ctrl, const struct ans_completion *cqe,
+                               uint8_t *buf, struct ans_proto_reply *reply)
 {
     uint32_t sc = (uint32_t)cqe->status & 0xff, sct = ((uint32_t)cqe->status >> 8) & 7;
     uint32_t ca = (reply->cmd.cmd.cdw10 >> 3) & 7;
     uint32_t slot = reply->cmd.cmd.cdw10 & 7;
+    bool retry = STEP(reply->cmd.step) == P_FW_ACTIVATE_RETRY;
 
-    if (cqe->status == 0) {
+    if (ans_nvme_ok(cqe->status)) {
         wr32(buf + IOC_RETURNCODE, RC_SUCCESS);
         answer(reply, ANS_SRB_SUCCESS);
-        reply->reset_controller = ca == 1 || ca == 2;
+        /*
+         * A reset unless the image was only put into the slot (CA 0), or the controller
+         * can activate without one (FRMW bit 4) and this is not the second try (0x1cb90). The
+         * return code becomes 20h when the reset does not bring it up again (0x1ce50).
+         */
+        reply->reset_controller = ca != 0 && !((ctrl->info->frmw & 0x10) && !retry);
         return;
     }
     if (sct == 1) {
@@ -861,6 +883,12 @@ static void firmware_activated(const struct ans_completion *cqe, uint8_t *buf,
             return;
         }
         if (sc == 0x0b) { /* activation requires a conventional reset */
+            wr32(buf + IOC_RETURNCODE, RC_POWER_CYCLE);
+            answer(reply, ANS_SRB_SUCCESS);
+            return;
+        }
+        if (sc == 0x10 && !((ctrl->info->cap >> 36) & 1)) {
+            /* a subsystem reset, and the controller cannot (CAP.NSSRS): that fails (0x17098) */
             wr32(buf + IOC_RETURNCODE, RC_POWER_CYCLE);
             answer(reply, ANS_SRB_SUCCESS);
             return;
@@ -885,6 +913,44 @@ static void firmware_activated(const struct ans_completion *cqe, uint8_t *buf,
 }
 
 /* ------------------------------------------------------------------------------- */
+
+/*
+ * The streams codes on a controller without directives (OACS bit 5 clear, as this one):
+ * stornvme 0x14001bc28, 0x14001ba20, 0x14001bf90. LUN FFh is not a LUN of a namespace.
+ */
+static void streams(uint32_t nsid, const struct ans_ns *ns, uint32_t code, uint8_t *buf,
+                    uint32_t len, struct ans_proto_reply *reply)
+{
+    bool no_lun = nsid == 0x100 || !ns;
+
+    if (code == CODE_STREAMS_OPEN) {
+        if (no_lun)
+            answer(reply, ANS_SRB_INVALID_LUN);
+        else if (len < 0x24)
+            answer(reply, ANS_SRB_INVALID_REQUEST);
+        else if (len < 0x4c) {
+            wr32(buf + IOC_HEADER, 1);
+            wr32(buf + 0x20, 0x30);
+            wr32(buf + IOC_LENGTH, 8);
+            answer(reply, ANS_SRB_DATA_OVERRUN);
+        } else if (rd32(buf + IOC_HEADER) != 1)
+            answer(reply, ANS_SRB_INVALID_REQUEST);
+        else
+            answer(reply, ANS_SRB_ERROR); /* the streams cannot be set up */
+        return;
+    }
+    if (len < (code == CODE_STREAMS_QUERY ? 0x24u : 0x28u))
+        answer(reply, ANS_SRB_BAD_SRB_BLOCK_LENGTH);
+    else if (code == CODE_STREAMS_PARAMS &&
+             (rd32(buf + 0x20) < 0x0c || rd32(buf + IOC_HEADER) != 1))
+        answer(reply, ANS_SRB_INVALID_REQUEST);
+    else if (nsid == 0x100)
+        answer(reply, ANS_SRB_INVALID_LUN);
+    else {
+        wr32(buf + IOC_LENGTH, 0);
+        answer(reply, ANS_SRB_INVALID_REQUEST);
+    }
+}
 
 void ans_proto_ioctl(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *ns, uint32_t nsid,
                      bool adapter, uint8_t *buf, uint32_t len, struct ans_proto_reply *reply)
@@ -918,6 +984,14 @@ void ans_proto_ioctl(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *ns, 
         endurance(ns, buf, len, reply);
         return;
     }
+    if (code == CODE_QUERY_PROPERTY && signature_is(buf, "QUEUEINF")) {
+        answer(reply, ANS_SRB_SUCCESS); /* no reserved queues to tell of (0x14001b3a8) */
+        return;
+    }
+    if (code == CODE_STREAMS_OPEN || code == CODE_STREAMS_QUERY || code == CODE_STREAMS_PARAMS) {
+        streams(nsid, ns, code, buf, len, reply);
+        return;
+    }
     if (code == CODE_SET_PROPERTY && signature_is(buf, "SETPROTO")) {
         set_protocol(ctrl, lun_nsid, adapter, buf, len, reply);
         return;
@@ -927,6 +1001,13 @@ void ans_proto_ioctl(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *ns, 
         return;
     }
     answer(reply, ANS_SRB_INVALID_REQUEST);
+}
+
+/* The controller did not come up after a firmware's reset: return code 20h (0x1ce50). */
+void ans_proto_reset_failed(uint8_t *buf, uint32_t len)
+{
+    if (buf && len >= FW_HEADER)
+        wr32(buf + IOC_RETURNCODE, RC_POWER_CYCLE);
 }
 
 /* ------------------------------------------------------------------------------- */
@@ -1021,12 +1102,12 @@ void ans_proto_done(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *ns, u
     (void)adapter;
     switch (STEP(step)) {
         case P_DATA:
-            if (!cqe || cqe->status) {
+            if (failed(cqe)) {
                 /*
                  * A later piece of a log read refused as an invalid field (SCT 0, SC 02h):
-                 * what was read so far (stornvme 0x20e60).
+                 * what was read so far (stornvme 0x20e60, 0x2122c).
                  */
-                if ((step & P_LOG) && reply->done && cqe && cqe->status == 0x0002) {
+                if ((step & P_LOG) && reply->done && cqe && (cqe->status & 0x7ff) == 0x002) {
                     wr32(buf + PS_DATALENGTH, reply->done);
                     answer(reply, ANS_SRB_SUCCESS);
                     return;
@@ -1051,9 +1132,9 @@ void ans_proto_done(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *ns, u
             return;
 
         case P_SETPROTO:
-            if (!cqe || cqe->status) {
+            if (failed(cqe)) {
                 wr32(buf + PS_DATALENGTH, 0);
-                answer(reply, cqe ? mapped(cqe->status) : ANS_SRB_ERROR);
+                answer(reply, cqe ? mapped(cqe->status) : SRB_BUS_RESET);
                 return;
             }
             copy(buf + reply->cmd.buf_offset, data, reply->cmd.bytes);
@@ -1063,8 +1144,8 @@ void ans_proto_done(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *ns, u
 
         case P_TEMP_LOG: {
             uint32_t n = 1, size;
-            if (!cqe || cqe->status) {
-                answer(reply, cqe ? mapped(cqe->status) : ANS_SRB_ERROR);
+            if (failed(cqe)) {
+                answer(reply, cqe ? mapped(cqe->status) : SRB_BUS_RESET);
                 return;
             }
             for (uint32_t i = 1; i <= 8; i++)
@@ -1099,7 +1180,7 @@ void ans_proto_done(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *ns, u
         case P_TEMP_THRESHOLD: {
             uint32_t s = (step >> 8) & 0xff, under = (step >> 16) & 1, n = step >> 24;
             uint8_t *e = buf + T_INFO + T_ENTRY * s;
-            if (!cqe || cqe->status) {
+            if (failed(cqe)) {
                 answer(reply, cqe ? mapped(cqe->status) : ANS_SRB_ERROR);
                 return;
             }
@@ -1119,8 +1200,9 @@ void ans_proto_done(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *ns, u
             return;
         }
         case P_ENDURANCE:
-            if (!cqe || cqe->status) {
-                answer(reply, cqe ? mapped(cqe->status) : ANS_SRB_ERROR);
+            wr32(buf + IOC_LENGTH, 0x38); /* also when it fails (0x140020e40) */
+            if (failed(cqe)) {
+                answer(reply, cqe ? mapped(cqe->status) : SRB_BUS_RESET);
                 return;
             }
             /* as stornvme (0x140020dc4): GroupId is the namespace's NVM set */
@@ -1129,16 +1211,16 @@ void ans_proto_done(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *ns, u
             wr32(buf + 0x30, data[5]);
             copy(buf + 0x34, data + 0x30, 16);
             copy(buf + 0x44, data + 0x40, 16);
-            wr32(buf + IOC_LENGTH, 0x38);
             answer(reply, ANS_SRB_SUCCESS);
             return;
 
         case P_SETTEMPT:
-            answer(reply, !cqe ? ANS_SRB_ERROR : cqe->status ? mapped(cqe->status) : ANS_SRB_SUCCESS);
+            answer(reply, !cqe ? SRB_BUS_RESET
+                          : ans_nvme_ok(cqe->status) ? ANS_SRB_SUCCESS : mapped(cqe->status));
             return;
 
         case P_FW_INFO:
-            if (!cqe || cqe->status) {
+            if (failed(cqe)) {
                 wr32(buf + IOC_RETURNCODE, RC_ERROR);
                 answer(reply, cqe ? mapped(cqe->status) : ANS_SRB_ERROR);
                 return;
@@ -1150,7 +1232,7 @@ void ans_proto_done(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *ns, u
             if (!cqe) {
                 wr32(buf + IOC_RETURNCODE, RC_CONTROLLER_ERROR);
                 answer(reply, ANS_SRB_ERROR);
-            } else if (cqe->status == 0) {
+            } else if (ans_nvme_ok(cqe->status)) {
                 wr32(buf + IOC_RETURNCODE, RC_SUCCESS);
                 answer(reply, ANS_SRB_SUCCESS);
             } else {
@@ -1169,7 +1251,7 @@ void ans_proto_done(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *ns, u
                 answer(reply, ANS_SRB_ERROR);
                 return;
             }
-            firmware_activated(cqe, buf, reply);
+            firmware_activated(ctrl, cqe, buf, reply);
             return;
 
         case P_COMMAND:
@@ -1179,11 +1261,12 @@ void ans_proto_done(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *ns, u
             }
             wr32(buf + PC_FIXED, cqe->result);
             wr32(buf + PC_FIXED2, cqe->result1);
-            if (cqe->status == 0) {
+            if (ans_nvme_ok(cqe->status)) {
                 /* the part from the device; with data both ways it went to the device too */
                 if (rd32(buf + PC_FROMLEN))
                     copy(buf + reply->cmd.buf_offset, data, reply->cmd.bytes);
-                wr32(buf + PC_RETURN, PS_SUCCESS);
+                wr32(buf + PC_RETURN, PS_SUCCESS); /* 64 bits in stornvme (0x20938): */
+                wr32(buf + PC_ERRORCODE, 0);       /* the error code too */
                 answer(reply, ANS_SRB_SUCCESS);
                 return;
             }
@@ -1200,7 +1283,7 @@ void ans_proto_done(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *ns, u
             return;
 
         case P_COMMAND_ERRLOG:
-            if (cqe && cqe->status == 0)
+            if (!failed(cqe))
                 copy(buf + reply->cmd.buf_offset, data, min32(rd32(buf + PC_ERRLEN), 64));
             answer(reply, ANS_SRB_SUCCESS);
             return;

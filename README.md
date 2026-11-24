@@ -13,7 +13,7 @@ the SiliconNT repository (`docs/DESIGN.md`).
 
 | Path | What |
 |---|---|
-| `ans/core/` | Everything that talks to the controller (coprocessor, mailbox, SART, NVMe queues, reset), from m1n1 v1.9.9's MIT files (`LICENSE.m1n1`). Plain C with no operating system in it: the same code runs in the m1n1 test guest and the firmware. It sends any NVMe command its caller gives it. `ans_core.h` and `ans_env.h` are its interface. |
+| `ans/core/` | Everything that talks to the controller (coprocessor, mailbox, SART, NVMe queues, reset), from m1n1 v1.9.9's MIT files (`LICENSE.m1n1`). Plain C with no operating system in it: the same code runs in the m1n1 test guest and the firmware. It sends any NVMe command its caller gives it; what it sends by itself at a start is the caller's choice (`ans_config.steps`): only what everyone needs (the firmware), or also what Windows's own NVMe driver sends (the miniport). `ans_core.h` and `ans_env.h` are its interface. |
 | `ans/core/test/` | The model test: the core against a fake controller on the host. |
 | `ans/miniport.c` | Storport's entry points, and the worker that runs admin commands and recovers the controller. |
 | `ans/env_storport.c` | The core's environment on Windows (registers, memory for the device, waiting, the log). |

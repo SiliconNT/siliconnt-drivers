@@ -85,6 +85,9 @@ typedef struct _ANS_ADAPTER {
     /* the namespaces as LUNs, and what the SCSI layer reads; under the interrupt lock */
     struct ans_scsi_ctrl ctrl;
     uint8_t luns[ANS_MAX_LUNS];
+    struct ans_scsi_state scsi_state;    /* kept over a stop and start of the device */
+    char serial[21];                     /* as identified last; kept while the controller is down */
+    uint16_t cntlid;
 
     STOR_DPC dpc;
     bool dpc_ready;                      /* dpc initialized (HwInitialize) */

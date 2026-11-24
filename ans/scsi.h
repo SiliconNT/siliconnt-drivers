@@ -25,12 +25,14 @@
 /* SRB status values (srb.h) the layer answers with. */
 #define ANS_SRB_SUCCESS                0x01
 #define ANS_SRB_ERROR                  0x04
+#define ANS_SRB_BUSY                   0x05
 #define ANS_SRB_INVALID_REQUEST        0x06
 #define ANS_SRB_NO_DEVICE              0x08
 #define ANS_SRB_DATA_OVERRUN           0x12
 #define ANS_SRB_BAD_SRB_BLOCK_LENGTH   0x15
 #define ANS_SRB_ACCESS_DENIED          0x17
 #define ANS_SRB_OPERATION_IN_PROGRESS  0x18
+#define ANS_SRB_INVALID_LUN            0x20
 #define ANS_SRB_INSUFFICIENT_RESOURCES 0x26
 #define ANS_SRB_INTERNAL_ERROR         0x30
 
@@ -54,6 +56,27 @@
 #define ANS_SRB_FLAGS_DATA_IN  0x40u
 #define ANS_SRB_FLAGS_DATA_OUT 0x80u
 
+/*
+ * Whether an NVMe status field (ans_completion.status: bits 0-7 code, 8-10 type, then CRD,
+ * More and DNR) says success: the code and its type, as stornvme looks at them (0xc3fc).
+ */
+static __inline bool ans_nvme_ok(int status)
+{
+    return (status & 0x7ff) == 0;
+}
+
+/*
+ * What the SCSI layer keeps between commands, as stornvme keeps it in its device extension.
+ * The miniport owns it; everything in here changes under the interrupt lock.
+ */
+struct ans_scsi_state {
+    bool wce_set;    /* a MODE SELECT made the write cache setting ... */
+    bool wce_on;     /* ... to this: set again when the controller cannot keep it */
+    bool unit_started;   /* START STOP UNIT: the unit is started (set at each start) */
+    uint32_t unit_stops; /* STOP UNITs since the last START; the last LUN's stops the unit */
+    uint8_t hidden[32];  /* a bit for each LUN REPORT LUNS leaves out: its unit was removed */
+};
+
 /* The controller, for every LUN. */
 struct ans_scsi_ctrl {
     const struct ans_info *info; /* as ans_start() found it */
@@ -61,6 +84,7 @@ struct ans_scsi_ctrl {
     uint16_t temp_threshold;     /* over-temperature threshold, kelvin; 0xffff not known yet */
     uint32_t nluns;              /* LUNs that have a namespace, ascending */
     const uint8_t *luns;
+    struct ans_scsi_state *state;
 };
 
 enum ans_scsi_action {
@@ -90,6 +114,8 @@ struct ans_scsi_reply {
     uint8_t sense_key;
     uint8_t asc;
     uint8_t ascq;
+    bool plain_success; /* the sense goes into the buffer, but the SRB status does not say
+                           that there is any (PERSISTENT RESERVE IN) */
     bool set_length;   /* write length into the request's transfer length */
     uint32_t length;
     uint64_t lba;      /* READ, WRITE */
@@ -134,6 +160,9 @@ void ans_scsi_nvme_error(int status, struct ans_scsi_reply *reply);
  * the rest of it. Returns the bytes of sense data written: 18, or fewer when len is smaller.
  */
 uint32_t ans_scsi_sense(const struct ans_scsi_reply *reply, uint8_t *sense, uint32_t len);
+
+/* Fills reply as a failure without sense: the SRB status, no SCSI status. */
+void ans_scsi_plain_fail(struct ans_scsi_reply *reply, uint8_t srb_status);
 
 /* Fills reply as a failure with fixed-format sense (also for the miniport's own use). */
 void ans_scsi_fail(struct ans_scsi_reply *reply, uint8_t srb_status, uint8_t key, uint8_t asc,

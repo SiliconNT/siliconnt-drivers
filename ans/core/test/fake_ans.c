@@ -970,10 +970,14 @@ static void execute(struct fake *f, int q, uint32_t tag)
                 status = 0x0b;
                 break;
             }
-            if (rc.slba + nlb > ns_size(f, nsid) || (cdw12 & 0xbfff0000u)) {
+            if (cdw12 & 0xbfff0000u) {
                 fake_violation(f, "%s of %u blocks at %llu of namespace %u: cdw12 %x",
                                opcode == 1 ? "write" : "read", nlb, (unsigned long long)rc.slba,
                                nsid, cdw12);
+                status = 0x2;
+                break;
+            }
+            if (rc.slba + nlb > ns_size(f, nsid)) { /* LBA Out of Range, as NVMe has it */
                 status = 0x80;
                 break;
             }

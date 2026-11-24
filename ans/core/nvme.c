@@ -1238,9 +1238,9 @@ int ans_rw(struct ans_core *core, uint16_t tag, const struct ans_rw *rw)
     if (r)
         return r;
     ns = ans_get_ns(core, rw->nsid);
+    /* blocks past the namespace's end go to the controller, which answers 80h (stornvme) */
     if (!ns || !ns->usable || rw->blocks == 0 || rw->blocks > 0x10000 ||
-        (uint64_t)rw->blocks * ns->block_size > core->config.max_transfer ||
-        rw->lba >= ns->blocks || rw->blocks > ns->blocks - rw->lba) {
+        (uint64_t)rw->blocks * ns->block_size > core->config.max_transfer) {
         ans_log(core, "nvme: %s of %u blocks at %llu of namespace %u refused",
                 rw->write ? "write" : "read", rw->blocks, (unsigned long long)rw->lba, rw->nsid);
         return ANS_ERR_INVALID;

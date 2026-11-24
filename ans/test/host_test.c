@@ -1031,16 +1031,19 @@ static void test_scsi_read_write(void)
             n = rw_cdb(cdb, op, 16, 0, false);
             lun(l, cdb, n, dir, NULL, 4096, &r);
             CHECK(is_rw(&r, act, 16, 1, false));
-            /* the last two blocks; one more is past the end: what the controller answers (80h) */
+            /*
+             * the last two blocks; past the end is sent too, as stornvme sends it: the
+             * controller answers 80h, which scsi_nvme_error maps to 5/21h (user's decision)
+             */
             n = rw_cdb(cdb, op, end - 2, 2, false);
             lun(l, cdb, n, dir, NULL, 8192, &r);
             CHECK(is_rw(&r, act, end - 2, 2, false));
             n = rw_cdb(cdb, op, end - 1, 2, false);
             lun(l, cdb, n, dir, NULL, 8192, &r);
-            CHECK(failed(&r, ANS_SRB_ERROR, 5, 0x21, 0));
+            CHECK(is_rw(&r, act, end - 1, 2, false));
             n = rw_cdb(cdb, op, end, 1, false);
             lun(l, cdb, n, dir, NULL, 4096, &r);
-            CHECK(failed(&r, ANS_SRB_ERROR, 5, 0x21, 0));
+            CHECK(is_rw(&r, act, end, 1, false));
             /* the transfer length: none, or not whole blocks */
             n = rw_cdb(cdb, op, 0, 1, false);
             lun(l, cdb, n, dir, NULL, 0, &r);
@@ -1055,15 +1058,16 @@ static void test_scsi_read_write(void)
         }
         n = rw_cdb(cdb, op, 0xffffffffffffffffull, 1, false);
         lun(0, cdb, n, dir, NULL, 4096, &r);
-        CHECK(failed(&r, ANS_SRB_ERROR, 5, 0x21, 0));
+        CHECK(is_rw(&r, act, (op == 0x88 || op == 0x8a) ? 0xffffffffffffffffull : 0xffffffffull,
+                    1, false));
         n = rw_cdb(cdb, op, 0xffffffffu, 1, false);
         lun(0, cdb, n, dir, NULL, 4096, &r);
-        CHECK(failed(&r, ANS_SRB_ERROR, 5, 0x21, 0));
+        CHECK(is_rw(&r, act, 0xffffffffull, 1, false));
     }
     /* the high bytes of READ(16)'s LBA */
     n = rw_cdb(cdb, 0x88, 0x100000010ull, 1, false);
     lun(0, cdb, n, D_IN, NULL, 4096, &r);
-    CHECK(failed(&r, ANS_SRB_ERROR, 5, 0x21, 0));
+    CHECK(is_rw(&r, ANS_SCSI_READ, 0x100000010ull, 1, false));
     /* a 16-byte opcode in a 10-byte CDB: stornvme does not look at the CDB's length */
     rw_cdb(cdb, 0x88, 1, 1, false);
     lun(0, cdb, 10, D_IN, NULL, 4096, &r);
@@ -2187,8 +2191,7 @@ static const char *reply_problem(const struct ans_scsi_reply *r, uint8_t op,
                 return "I/O from another opcode";
             if (r->blocks == 0 || (uint64_t)r->blocks * ns->block_size != len)
                 return "I/O of another size than the transfer";
-            if (r->lba >= ns->blocks || r->blocks > ns->blocks - r->lba)
-                return "I/O past the namespace";
+            /* past the namespace's end is sent too: the controller answers (stornvme) */
             return NULL;
         case ANS_SCSI_FLUSH:
             return op == 0x35 ? NULL : "a flush from another opcode";

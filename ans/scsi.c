@@ -954,12 +954,11 @@ static void read_write(const struct ans_ns *ns, const uint8_t *cdb, uint32_t srb
     reply->lba = sixteen ? be64(cdb + 2) : be32(cdb + 2);
     reply->blocks = buf_len / ns->block_size;
     reply->fua = (cdb[1] & 0x08) != 0;
-    if (!ns_valid(ns) || reply->lba >= ns->blocks || reply->blocks > ns->blocks - reply->lba) {
-        /*
-         * What the controller answers to it (status 80h, which stornvme maps to this), but
-         * not sent: that Apple's controller itself refuses blocks past the namespace's end
-         * is not verified, and the next namespaces hold Apple's data (findings/0092).
-         */
+    /*
+     * Blocks past the namespace's end are sent too, and the controller answers (80h, which
+     * ans_scsi_nvme_error() makes 5/21h), as stornvme does (user's decision, findings/0092).
+     */
+    if (!ns_valid(ns)) {
         ans_scsi_fail(reply, ANS_SRB_ERROR, ANS_SENSE_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE, 0);
         return;
     }

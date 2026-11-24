@@ -524,8 +524,6 @@ static void test_read_refused(void)
 
     CHECK(t_read(r, ANS_MAX_IO_DEPTH, 0, 1, &one, 1) == ANS_ERR_INVALID); /* tag */
     CHECK(t_read(r, 0, 0, 0, &one, 1) == ANS_ERR_INVALID);                /* 0 blocks */
-    CHECK(t_read(r, 0, r->f.nsze, 1, &one, 1) == ANS_ERR_INVALID);       /* past end */
-    CHECK(t_read(r, 0, r->f.nsze - 1, 2, &one, 1) == ANS_ERR_INVALID);
     CHECK(t_read(r, 0, 0, 2, &one, 1) == ANS_ERR_INVALID); /* memory too short */
     CHECK(t_read(r, 0, 0, 1, NULL, 0) == ANS_ERR_INVALID);
 
@@ -635,8 +633,6 @@ static void test_writes(void)
 
     /* refused without touching the controller */
     uint32_t bells = r->f.doorbells;
-    CHECK(t_rw(r, 6, true, false, 2, 0x300, 1, &one, 1) == ANS_ERR_INVALID);  /* past end */
-    CHECK(t_rw(r, 6, true, false, 3, 0x7fff, 2, &w[1], 1) == ANS_ERR_INVALID);
     CHECK(t_rw(r, 6, true, false, 4, 0, 1, &one, 1) == ANS_ERR_INVALID);      /* no such */
     CHECK(t_rw(r, 6, true, false, 0, 0, 1, &one, 1) == ANS_ERR_INVALID);
     CHECK(t_rw(r, 6, true, false, 1, 0, 2, &one, 1) == ANS_ERR_INVALID);      /* short */
@@ -1025,6 +1021,33 @@ static void test_recover_controller_dead(void)
 static void test_recover_admin_hangs(void)
 {
     check_recover(true, 2);
+}
+
+/*
+ * Past the namespace's end: sent, and the controller answers LBA Out of Range (80h), as
+ * stornvme leaves it to the controller (findings/0092). Nothing is written.
+ */
+static void test_past_end_sent(void)
+{
+    struct rig *r = rig_new(3, false);
+    struct buf b = buf_new(r, 2 * 4096);
+    struct ans_segment one = {b.dva, 4096}, two = {b.dva, 2 * 4096};
+    struct done_rec d;
+
+    CHECK(start(r) == ANS_OK);
+    memset(&d, 0, sizeof(d));
+    CHECK(t_read(r, 0, r->f.nsze, 1, &one, 1) == ANS_OK);
+    CHECK(t_read(r, 1, r->f.nsze - 1, 2, &two, 1) == ANS_OK);
+    CHECK(t_rw(r, 2, true, false, 2, 0x300, 1, &one, 1) == ANS_OK);
+    CHECK(t_rw(r, 3, true, false, 3, 0x7fff, 2, &two, 1) == ANS_OK);
+    poll(r, &d);
+    for (int t = 0; t < 4; t++)
+        CHECK(d.done[t] && d.status[t] == 0x80);
+    for (int i = 0; i < FAKE_WBLOCKS; i++)
+        CHECK(!r->f.wblocks[i].used); /* nothing written */
+    stop(r);
+    CHECK(ans_get_state(&r->core) == ANS_OFF);
+    rig_finish(r);
 }
 
 /* R47 E1b: a coprocessor stopped while it runs never starts again in this boot. */
@@ -1685,6 +1708,7 @@ static const struct test tests[] = {
     {"recover_controller_dead", test_recover_controller_dead},
     {"recover_admin_hangs", test_recover_admin_hangs},
     {"no_restart_after_halt", test_no_restart_after_halt},
+    {"past_end_sent", test_past_end_sent},
     {"coprocessor_silent", test_coprocessor_silent},
     {"coprocessor_silent_interrupts", test_coprocessor_silent_interrupts},
     {"controller_never_ready", test_controller_never_ready},

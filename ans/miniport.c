@@ -257,8 +257,10 @@ static void fail_in_flight(PANS_ADAPTER a, const char *why)
 
 /*
  * The crash dump's copy recovers nothing: stornvme's HwResetBus does nothing in its crash
- * dump mode either (findings/0093). Once the controller is not ready, what is in flight
- * fails, and so does every later request (no_device()); diskdump gives the dump up.
+ * dump mode either (findings/0093). Once the core says the controller is not ready (the
+ * coprocessor crashed, or the conversation with it failed: nothing stornvme has), what is
+ * in flight fails, and so does every later request (no_device()); diskdump gives the write
+ * up. Left in flight, diskdump would wait for it for ever.
  */
 static void dump_lost(PANS_ADAPTER a, const char *why)
 {
@@ -309,7 +311,12 @@ static void controller_fatal(PANS_ADAPTER a, const char *why)
     if (!a->disk_present || !ans_fatal(&a->core))
         return;
     if (a->dump) {
-        dump_lost(a, "CSTS says the controller failed");
+        /*
+         * stornvme in its crash dump mode tries an asynchronous reset, which cannot get a
+         * work item there, and goes on: the request ended with its error, later ones are
+         * sent (findings/0093).
+         */
+        ans_log("dump: %s: CSTS says the controller failed; nothing is done", why);
         return;
     }
     ans_log("%s: CSTS says the controller failed: recovering", why);

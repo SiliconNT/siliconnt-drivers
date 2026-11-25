@@ -6,7 +6,7 @@
  * through ans_env.h, so the same code runs in the Windows miniport, the m1n1 test
  * guest, the model test on the host and the firmware. SiliconNT findings/0071
  * conclusions 16-24 say why it is built this way, findings/0090 conclusion 3 and
- * findings/0092 what versions 2 to 4 of the interface add.
+ * findings/0092 what versions 2 to 5 of the interface add.
  *
  * The core sends whatever NVMe command its caller wants; it checks only what the
  * hardware needs (tags, memory described by PRPs, block ranges), not which command it
@@ -41,7 +41,7 @@
 #include "sart.h"
 
 /* The interface only grows; environments check this when they need something new. */
-#define ANS_CORE_API_VERSION 4
+#define ANS_CORE_API_VERSION 5
 
 /*
  * Tags 0..61 at this interface. The controller sees them as 1..62: its two queues share
@@ -101,6 +101,18 @@ enum ans_write_cache {
     ANS_WC_ON,
 };
 
+/*
+ * What ans_start() asks the controller to identify; ANS_START_STORNVME only, and only when
+ * an earlier start has identified everything (otherwise everything is). stornvme identifies
+ * the namespaces once, when the device starts: a recovery keeps what is known, so that an
+ * identify answered wrong then cannot take a disk away (findings/0092 conclusion 7).
+ */
+enum ans_identify {
+    ANS_IDENTIFY_ALL = 0,    /* the controller and its namespaces: the device starts */
+    ANS_IDENTIFY_NONE,       /* nothing: the controller is recovered */
+    ANS_IDENTIFY_CONTROLLER, /* not the namespaces: recovered for a new firmware to take effect */
+};
+
 /* What the environment tells the core. findings/0071 conclusions 19, 32. */
 struct ans_config {
     bool ioq_registers;    /* nvme-secure-bar: write 0x1200 and 0x1208 after the I/O queues are made */
@@ -112,11 +124,13 @@ struct ans_config {
                               ans_info.max_transfer says how much that is */
     enum ans_start_steps steps; /* 0 (a zeroed configuration): ANS_START_PLAIN */
     enum ans_write_cache write_cache; /* ANS_START_STORNVME only: what ans_start() sets again */
+    enum ans_identify identify;       /* ANS_START_STORNVME only */
 };
 
 /*
- * What ans_start() found out. The strings are ASCII, padded with spaces, ended by NUL.
- * From nn on: fields of the identify controller data, as the controller gives them.
+ * What ans_start() found out, the last time it asked (enum ans_identify). The strings are
+ * ASCII, padded with spaces, ended by NUL. From nn on: fields of the identify controller
+ * data, as the controller gives them.
  */
 struct ans_info {
     uint64_t blocks;     /* namespace 1: number of blocks */
@@ -152,7 +166,8 @@ struct ans_info {
     /* ANS_START_STORNVME only: */
     uint16_t temp_threshold; /* the over temperature threshold in effect, kelvin; 0xffff when
                                 the controller did not say */
-    /* from identify with CNS 06h, 0 when the controller did not answer it */
+    /* from identify with CNS 06h; 0 until the controller answers it, asked again at every
+       start but ANS_IDENTIFY_NONE's; only ANS_IDENTIFY_ALL's begins with 0 */
     uint8_t dmrl;     /* most ranges of one dataset management command; 0: none said */
     uint8_t vsl, wzsl, wusl;
     uint32_t dmrsl;
@@ -267,8 +282,9 @@ struct ans_core {
     bool no_restart; /* the coprocessor was stopped while it was running: it does not start
                         again in this boot (R47) */
     bool teardown;   /* bringing the controller down: the limits of a stop, not of a start */
-    uint32_t skip_steps; /* enum ans_optional_step: commands that were not answered at an
-                            earlier start, left out since */
+    bool identified; /* the controller and its namespaces, by a start of this core */
+    uint32_t skip_steps; /* enum ans_optional_step: commands not answered in the ans_start()
+                            now running, left out when it tries again */
     uint32_t no_answer;  /* the one that ended the start now running by not being answered */
     struct ans_env *env;
     struct ans_config config;

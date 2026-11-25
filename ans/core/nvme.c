@@ -636,7 +636,9 @@ static int nvme_admin(struct ans_core *core, const struct ans_nvme_cmd *cmd, con
  * One of the commands whose failure stornvme does not mind (findings/0092 conclusion 7):
  * an error is noted, *ok tells of it. One that is not answered at all cannot be waited out
  * here, the single admin slot being still with the controller: the start fails, and
- * ans_start() runs it again without it. stornvme goes on.
+ * ans_start() runs it again without it. stornvme goes on. The next ans_start() sends it
+ * again, as stornvme does at every start that gets there (ANS_IDENTIFY_NONE sends no
+ * identify, so no CNS 06h either).
  */
 static int nvme_optional(struct ans_core *core, enum ans_optional_step step,
                          const struct ans_nvme_cmd *cmd, const char *what, bool *ok)
@@ -754,10 +756,12 @@ static int identify_controller(struct ans_core *core)
 }
 
 /*
- * The NVM command set's identify data (CNS 06h), as stornvme asks for it at every start:
- * after the controller's, for the namespace number FFFFFFFFh and command set 0
- * (NVMeGetControllerIoCommandSetIdentify 0x140026908). Without an answer the limits of
- * before stay. The page is cleared, so that a success without data reads as none said.
+ * The NVM command set's identify data (CNS 06h), as stornvme asks for it whenever it
+ * identifies the controller: after the controller's, for the namespace number FFFFFFFFh and
+ * command set 0 (NVMeGetControllerIoCommandSetIdentify 0x140026908). Without an answer what
+ * was there stays: 0 after ANS_IDENTIFY_ALL cleared it, the last answer after
+ * ANS_IDENTIFY_CONTROLLER. The page is cleared, so that a success without data reads as
+ * none said.
  */
 static int identify_command_set(struct ans_core *core)
 {
@@ -836,28 +840,20 @@ static int identify_namespace(struct ans_core *core, uint32_t nsid)
 }
 
 /*
- * The controller and every namespace up to NN, one by one: Linux does not ask Apple's
- * controllers for the list of active ones either (findings/0090 conclusion 2). One that
- * cannot be identified is left out. The first is the disk: without it the start fails,
- * except with ANS_START_STORNVME (stornvme starts with any namespaces or none).
+ * Every namespace up to NN, one by one: Linux does not ask Apple's controllers for the list
+ * of active ones either (findings/0090 conclusion 2). One that cannot be identified is left
+ * out. The first is the disk: without it the start fails, except with ANS_START_STORNVME
+ * (stornvme starts with any namespaces or none).
  */
-static int nvme_identify(struct ans_core *core)
+static int identify_namespaces(struct ans_core *core)
 {
     struct ans_info *info = &core->info;
     bool need_first = core->config.steps == ANS_START_PLAIN;
-    int r = identify_controller(core);
 
-    if (r)
-        return r;
-    if (core->config.steps == ANS_START_STORNVME) {
-        r = identify_command_set(core);
-        if (r)
-            return r;
-    }
     if (info->nn > ANS_MAX_NAMESPACES)
         ans_log(core, "nvme: namespaces above %u are left out", ANS_MAX_NAMESPACES);
     for (uint32_t nsid = 1; nsid <= info->nn && nsid <= ANS_MAX_NAMESPACES; nsid++) {
-        r = identify_namespace(core, nsid);
+        int r = identify_namespace(core, nsid);
         if (r && ((nsid == 1 && need_first) || core->nvme.admin == ANS_ADMIN_LOST ||
                   core->state != ANS_STARTING))
             return r;
@@ -869,6 +865,29 @@ static int nvme_identify(struct ans_core *core)
     }
     info->blocks = core->ns[0].blocks;
     info->block_size = core->ns[0].block_size;
+    return ANS_OK;
+}
+
+/*
+ * The controller and its namespaces, or what of them this start asks for (enum
+ * ans_identify). stornvme: NVMeControllerInitPart1 0x140004cd8-0x140004d74.
+ */
+static int nvme_identify(struct ans_core *core)
+{
+    struct ans_info *info = &core->info;
+    int r;
+
+    if (core->config.identify == ANS_IDENTIFY_NONE) {
+        ans_log(core, "nvme: what was identified before stays");
+        return ANS_OK;
+    }
+    r = identify_controller(core);
+    if (r == ANS_OK && core->config.steps == ANS_START_STORNVME)
+        r = identify_command_set(core);
+    if (r == ANS_OK && core->config.identify == ANS_IDENTIFY_ALL)
+        r = identify_namespaces(core);
+    if (r)
+        return r;
 
     if (info->mdts_bytes && info->mdts_bytes < core->config.max_transfer) {
         ans_log(core, "nvme: controller takes at most %u bytes per command, %u wanted",
@@ -881,6 +900,7 @@ static int nvme_identify(struct ans_core *core)
         info->max_transfer = info->mdts_bytes;
     else
         info->max_transfer = ANS_MAX_TRANSFER;
+    core->identified = true;
     return ANS_OK;
 }
 
@@ -999,18 +1019,12 @@ static int ans_hw_off(struct ans_core *core)
     return ans_pmgr_reset(core);
 }
 
-static void reset_state(struct ans_core *core)
+/* What an earlier start identified is asked again. */
+static void forget_identity(struct ans_core *core)
 {
-    struct ans_nvme *nvme = &core->nvme;
     struct ans_info *info = &core->info;
 
-    ans_asc_init(core);
-    ans_rtkit_init(core);
-    core->sart.protected_mask = 0;
-    core->sart.added_mask = 0;
-    nvme->inflight = 0;
-    nvme->admin = ANS_ADMIN_IDLE;
-    nvme->admin_status = 0;
+    core->identified = false;
     info->blocks = 0;
     info->block_size = 0;
     info->mdts_bytes = 0;
@@ -1020,12 +1034,31 @@ static void reset_state(struct ans_core *core)
     info->cap = 0;
     info->rtd3e = 0;
     info->rab = 0;
-    info->temp_threshold = 0xffff;
-    info->wc_saveable = false;
+    info->dmrl = info->vsl = info->wzsl = info->wusl = 0;
+    info->dmrsl = 0;
+    info->dmsl = 0;
     for (uint32_t i = 0; i < ANS_MAX_NAMESPACES; i++) {
         core->ns[i].blocks = 0;
         core->ns[i].usable = false;
     }
+}
+
+static void reset_state(struct ans_core *core)
+{
+    struct ans_nvme *nvme = &core->nvme;
+
+    ans_asc_init(core);
+    ans_rtkit_init(core);
+    core->sart.protected_mask = 0;
+    core->sart.added_mask = 0;
+    nvme->inflight = 0;
+    nvme->admin = ANS_ADMIN_IDLE;
+    nvme->admin_status = 0;
+    /* asked at every start, as stornvme does */
+    core->info.temp_threshold = 0xffff;
+    core->info.wc_saveable = false;
+    if (core->config.identify == ANS_IDENTIFY_ALL)
+        forget_identity(core);
 }
 
 /* The capabilities register: the controller's own time limits, and the command sets. */
@@ -1309,13 +1342,19 @@ int ans_start(struct ans_core *core, struct ans_env *env, const struct ans_confi
         config->max_transfer > ANS_MAX_TRANSFER ||
         (config->sart_version != 0 && config->sart_version != 2 && config->sart_version != 3 &&
          config->sart_version != 4) ||
-        (config->steps != ANS_START_PLAIN && config->steps != ANS_START_STORNVME)) {
-        ans_log(core, "ans: bad configuration: io_depth %u max_transfer %u sart_version %u steps %u",
+        (config->steps != ANS_START_PLAIN && config->steps != ANS_START_STORNVME) ||
+        (config->identify != ANS_IDENTIFY_ALL && config->identify != ANS_IDENTIFY_NONE &&
+         config->identify != ANS_IDENTIFY_CONTROLLER)) {
+        ans_log(core, "ans: bad configuration: io_depth %u max_transfer %u sart_version %u steps %u "
+                      "identify %u",
                 config->io_depth, config->max_transfer, config->sart_version,
-                (unsigned)config->steps);
+                (unsigned)config->steps, (unsigned)config->identify);
         return ANS_ERR_INVALID;
     }
     core->config = *config;
+    if (core->config.steps == ANS_START_PLAIN || !core->identified)
+        core->config.identify = ANS_IDENTIFY_ALL;
+    core->skip_steps = 0;
 
     /* findings/0071 conclusion 30: a running coprocessor is not taken over */
     if (ans_asc_cpu_running(core)) {
@@ -1348,7 +1387,7 @@ int ans_start(struct ans_core *core, struct ans_env *env, const struct ans_confi
         uint32_t unanswered = core->no_answer;
         ans_teardown(core);
         if (unanswered && core->state != ANS_CRASHED && !core->no_restart) {
-            /* a command nobody minds, not answered: the next start goes without it */
+            /* a command nobody minds, not answered: the next try goes without it */
             core->skip_steps |= unanswered;
             ans_log(core, "ans: trying again without it");
             continue;
@@ -1776,16 +1815,6 @@ bool ans_isr(struct ans_core *core, ans_done_fn *done, void *ctx)
     return handled;
 }
 
-/*
- * Handles the coprocessor's messages that ans_isr() took in. Only while the core is
- * ready: during ans_start() and ans_stop() the waiting thread handles them itself,
- * because answering may need memory.
- *
- * When the coprocessor crashed, the controller is stopped on the spot, as ans_halt()
- * does: RUN cleared, then the reset; nothing of the NVMe range is touched. Commands in
- * flight are not completed; the caller completes them when it sees ANS_CRASHED. When the
- * conversation failed, the core only takes no more commands (ANS_FAILED, check_rtkit()).
- */
 bool ans_fatal(struct ans_core *core)
 {
     uint32_t csts;
@@ -1797,6 +1826,16 @@ bool ans_fatal(struct ans_core *core)
     return csts != 0xffffffffu && (csts & NVME_CSTS_CFS) != 0;
 }
 
+/*
+ * Handles the coprocessor's messages that ans_isr() took in. Only while the core is
+ * ready: during ans_start() and ans_stop() the waiting thread handles them itself,
+ * because answering may need memory.
+ *
+ * When the coprocessor crashed, the controller is stopped on the spot, as ans_halt()
+ * does: RUN cleared, then the reset; nothing of the NVMe range is touched. Commands in
+ * flight are not completed; the caller completes them when it sees ANS_CRASHED. When the
+ * conversation failed, the core only takes no more commands (ANS_FAILED, check_rtkit()).
+ */
 void ans_mbox_service(struct ans_core *core)
 {
     if (core->state != ANS_READY)

@@ -1351,7 +1351,10 @@ static void test_stornvme_start(void)
     rig_finish(r);
 }
 
-/* An optional command that is never answered: the start runs again without it, for good. */
+/*
+ * An optional command that is never answered: the start runs again without it; the next
+ * ans_start() asks again, as stornvme does at every start.
+ */
 static void test_optional_not_answered(void)
 {
     static const struct {
@@ -1372,14 +1375,17 @@ static void test_optional_not_answered(void)
             if (r->f.cmds[k].queue == 0 && r->f.cmds[k].opcode == t[i].opcode && t[i].feature >= 0 &&
                 (r->f.cmds[k].cdw10 & 0xff) == (uint32_t)t[i].feature)
                 sent++;
-        CHECK(sent == 1); /* once; not at the start that worked */
+        CHECK(sent == 1); /* once; not at the try that worked */
         stop(r);
+        /* the next start: sent again, and answered now */
         r->f.ncmds = 0;
-        /* left out from now on */
+        r->f.hang_feature = -1;
+        r->f.hang_cs = false;
+        r->f.cs_status = 0;
+        r->f.cs_data[3] = 9;
         CHECK(start(r) == ANS_OK);
-        for (uint32_t k = 0; k < r->f.ncmds; k++)
-            CHECK(!(r->f.cmds[k].queue == 0 && r->f.cmds[k].opcode == t[i].opcode &&
-                    t[i].feature >= 0 && (r->f.cmds[k].cdw10 & 0xff) == (uint32_t)t[i].feature));
+        CHECK(t[i].feature < 0 ? ans_get_info(&r->core)->dmrl == 9
+                               : count_feature(r, t[i].opcode, (uint32_t)t[i].feature) == 1);
         stop(r);
         rig_finish(r);
     }
@@ -1425,11 +1431,138 @@ static void test_write_cache_kept(void)
         stop(r);
         rig_finish(r);
     }
-    /* a start without stornvme's steps leaves it alone */
+    /* not answered once: the start works without it, and the next one sets it again */
     struct rig *r = rig_new(3, false);
+    r->cfg.steps = ANS_START_STORNVME;
+    r->cfg.write_cache = ANS_WC_OFF;
+    r->f.features[6] = 1;
+    r->f.hang_feature = 6;
+    CHECK(start(r) == ANS_OK);
+    CHECK(env_logged(&r->env, "timeout while waiting for set the write cache again"));
+    CHECK(count_feature(r, 0x09, 6) == 1 && r->f.features[6] == 1);
+    stop(r);
+    r->f.hang_feature = -1;
+    CHECK(start(r) == ANS_OK);
+    CHECK(count_feature(r, 0x09, 6) == 2 && r->f.features[6] == 0);
+    stop(r);
+    rig_finish(r);
+
+    /* a start without stornvme's steps leaves it alone */
+    r = rig_new(3, false);
     r->cfg.write_cache = ANS_WC_OFF;
     CHECK(start(r) == ANS_OK);
     CHECK(count_cmds(&r->f, 0, 0x09) == 0);
+    stop(r);
+    rig_finish(r);
+}
+
+/*
+ * What a recovery identifies (enum ans_identify): nothing, or the controller only after a
+ * new firmware; the namespaces stay either way. A start of the device asks everything.
+ */
+static void test_identify_again(void)
+{
+    struct rig *r = rig_new(3, false);
+    const struct ans_info *info = ans_get_info(&r->core);
+    struct buf b = buf_new(r, 4096);
+    struct ans_segment s = {b.dva, 4096};
+    struct done_rec d;
+
+    r->cfg.steps = ANS_START_STORNVME;
+    r->f.cs_status = 0;
+    memcpy(r->f.cs_data, "\x01\x02\x03\x80\x00\x10\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00", 16);
+
+    /* nothing identified yet: everything is, whatever is asked for */
+    r->cfg.identify = ANS_IDENTIFY_NONE;
+    CHECK(start(r) == ANS_OK);
+    CHECK(count_cmds(&r->f, 0, 0x06) == 5);
+    CHECK(ans_get_ns(&r->core, 3) && info->nn == 3 && info->dmrl == 0x80);
+    stop(r);
+
+    /* a recovery: no identify at all, so one the controller would answer wrong hurts nothing */
+    r->f.ns_status[1] = 0x0b;
+    r->f.cs_status = 0x02;
+    r->f.mdts = 7;
+    r->f.ncmds = 0;
+    CHECK(start(r) == ANS_OK);
+    CHECK(count_cmds(&r->f, 0, 0x06) == 0);
+    CHECK(env_logged(&r->env, "what was identified before stays"));
+    CHECK(count_cmds(&r->f, 0, 0x05) == 1 && count_cmds(&r->f, 0, 0x01) == 1);
+    CHECK(count_feature(r, 0x09, 7) == 1 && count_feature(r, 0x0a, 4) == 1);
+    CHECK(info->nn == 3 && info->mdts_bytes == 1024 * KIB && info->max_transfer == MAX_XFER &&
+          info->cap == r->f.cap && info->dmrl == 0x80 && info->dmsl == 1ull << 32);
+    CHECK(ans_get_ns(&r->core, 1) && ans_get_ns(&r->core, 1)->usable &&
+          info->blocks == r->f.nsze && info->block_size == 4096);
+    memset(&d, 0, sizeof(d));
+    CHECK(t_read(r, 2, 9, 1, &s, 1) == ANS_OK);
+    poll(r, &d);
+    CHECK(d.done[2] && d.status[2] == 0 && data_ok(b.va, 9, 4096, 4096));
+    stop(r);
+
+    /* a new firmware: the controller and the command set again, no namespace */
+    r->cfg.identify = ANS_IDENTIFY_CONTROLLER;
+    r->f.ncmds = 0;
+    CHECK(start(r) == ANS_OK);
+    CHECK(count_cmds(&r->f, 0, 0x06) == 2 && r->f.cmds[0].cdw10 == 1 && r->f.cmds[1].cdw10 == 6);
+    CHECK(info->mdts_bytes == 512 * KIB && info->max_transfer == MAX_XFER);
+    CHECK(info->dmrl == 0x80 && info->dmsl == 1ull << 32); /* not answered: as it was */
+    CHECK(ans_get_ns(&r->core, 1) && ans_get_ns(&r->core, 1)->usable && ans_get_ns(&r->core, 3));
+    stop(r);
+
+    /* the controller's own identify is not optional; what was known stays for the next try */
+    r->f.fail_admin_opcode = 0x06;
+    CHECK(start(r) == ANS_ERR_DEVICE);
+    r->f.fail_admin_opcode = -1;
+    r->cfg.identify = ANS_IDENTIFY_NONE;
+    CHECK(start(r) == ANS_OK);
+    CHECK(ans_get_ns(&r->core, 1) != NULL && info->nn == 3 && info->mdts_bytes == 512 * KIB &&
+          info->dmrl == 0x80 && strncmp(info->model, "APPLE SSD", 9) == 0);
+    stop(r);
+
+    /* tried again inside one ans_start() (no HELLO the first time): still nothing identified */
+    r->f.silent_starts = 1;
+    r->f.ncmds = 0;
+    CHECK(start(r) == ANS_OK);
+    CHECK(env_logged(&r->env, "trying again (1 of 2)"));
+    CHECK(count_cmds(&r->f, 0, 0x06) == 0 && ans_get_ns(&r->core, 3) && info->nn == 3);
+    stop(r);
+
+    /* the device starts again: everything is asked, and only what is answered now counts */
+    r->cfg.identify = ANS_IDENTIFY_ALL;
+    r->f.ncmds = 0;
+    CHECK(start(r) == ANS_OK);
+    CHECK(count_cmds(&r->f, 0, 0x06) == 5);
+    CHECK(ans_get_ns(&r->core, 1) == NULL && ans_get_ns(&r->core, 2) != NULL);
+    CHECK(info->vsl == 0 && info->wzsl == 0 && info->wusl == 0 && info->dmrl == 0 &&
+          info->dmrsl == 0 && info->dmsl == 0);
+    stop(r);
+    r->f.ns_status[1] = 0;
+
+    /* a start that failed while identifying leaves nothing: the next asks everything again */
+    r->f.fail_admin_opcode = 0x06;
+    CHECK(start(r) == ANS_ERR_DEVICE);
+    CHECK(ans_get_ns(&r->core, 2) == NULL);
+    r->f.fail_admin_opcode = -1;
+    r->cfg.identify = ANS_IDENTIFY_NONE;
+    r->f.ncmds = 0;
+    CHECK(start(r) == ANS_OK);
+    CHECK(count_cmds(&r->f, 0, 0x06) == 5 && ans_get_ns(&r->core, 1) != NULL);
+    stop(r);
+
+    /* the firmware's start always asks everything */
+    r->cfg.steps = ANS_START_PLAIN;
+    r->f.ncmds = 0;
+    CHECK(start(r) == ANS_OK);
+    CHECK(count_cmds(&r->f, 0, 0x06) == 4);
+    stop(r);
+    rig_finish(r);
+
+    /* the controller only, asked of a core that has identified nothing: everything */
+    r = rig_new(3, false);
+    r->cfg.steps = ANS_START_STORNVME;
+    r->cfg.identify = ANS_IDENTIFY_CONTROLLER;
+    CHECK(start(r) == ANS_OK);
+    CHECK(count_cmds(&r->f, 0, 0x06) == 5 && ans_get_ns(&r->core, 1) && ans_get_ns(&r->core, 3));
     stop(r);
     rig_finish(r);
 }
@@ -2056,8 +2189,8 @@ static void test_bad_configuration(void)
 {
     struct rig *r = rig_new(3, false);
     struct ans_config good = r->cfg;
-    struct ans_config bad[7];
-    for (int i = 0; i < 7; i++)
+    struct ans_config bad[8];
+    for (int i = 0; i < 8; i++)
         bad[i] = good;
     bad[0].io_depth = 0;
     bad[1].io_depth = ANS_MAX_IO_DEPTH + 1;
@@ -2066,7 +2199,8 @@ static void test_bad_configuration(void)
     bad[4].io_depth = 0xffffffffu;
     bad[5].max_transfer = ANS_MAX_TRANSFER + 4096;
     bad[6].steps = (enum ans_start_steps)(ANS_START_STORNVME + 1);
-    for (int i = 0; i < 7; i++)
+    bad[7].identify = (enum ans_identify)(ANS_IDENTIFY_CONTROLLER + 1);
+    for (int i = 0; i < 8; i++)
         CHECK(ans_start(&r->core, &r->env, &bad[i]) == ANS_ERR_INVALID);
     CHECK(r->f.reg_writes == 0);
     CHECK(ans_get_state(&r->core) == ANS_OFF);
@@ -2149,6 +2283,7 @@ static const struct test tests[] = {
     {"stornvme_start", test_stornvme_start},
     {"optional_not_answered", test_optional_not_answered},
     {"write_cache_kept", test_write_cache_kept},
+    {"identify_again", test_identify_again},
     {"fatal", test_fatal},
     {"start_retried", test_start_retried},
     {"recover_read_hangs", test_recover_read_hangs},

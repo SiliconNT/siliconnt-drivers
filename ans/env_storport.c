@@ -119,6 +119,11 @@ bool ans_env_dma_alloc(struct ans_env *env, size_t size, struct ans_dma *dma)
     dma->dva = 0;
     dma->size = 0;
     dma->env_priv = NULL;
+    if (env->dump) {
+        /* Storport's dump port allocates nothing; a core taken over never asks (ans_core.h) */
+        ans_log("env: device memory asked for in the crash dump's copy, refused");
+        return false;
+    }
     if (!env->passive) {
         ans_log("env: device memory asked for outside start or stop, refused");
         return false;
@@ -209,6 +214,11 @@ uint32_t ans_env_wait(struct ans_env *env, uint32_t usec)
 
     if (usec == 0)
         usec = 1;
+    if (env->dump) {
+        /* the crash dump's copy: nothing else runs, and the core polls between waits */
+        StorPortStallExecution(usec);
+        return usec;
+    }
     if (!env->passive) {
         /* the core waits only in ans_start(), ans_stop() and ans_admin(); this is a bug */
         ans_log("env: wait outside start or stop, spinning %u us", usec);

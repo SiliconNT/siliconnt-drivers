@@ -28,8 +28,11 @@
  *   - Shutdown brings the controller down in the worker (SRB_FUNCTION_POWER, D3); a
  *     stop or removal in ScsiStopAdapter, which Storport calls at PASSIVE_LEVEL with the
  *     interrupts disconnected. Either way it can be started again.
- *   - Crash dump and hibernation (the "dump_" copy of the driver) are not supported yet:
- *     loaded that way, it refuses the adapter.
+ *   - Crash dump (findings/0093): diskdump.sys loads this file once more as "dump_ans.sys"
+ *     and calls it at the crash, on one processor with interrupts off. That copy takes the
+ *     core over from this one (struct ans_handoff, MiniportDumpData), brings the controller
+ *     down the normal way and up again in this one's memory, all by polling, and writes.
+ *     Hibernation is not supported: loaded for it, the copy refuses the adapter.
  */
 
 #include "adapter.h"
@@ -253,6 +256,26 @@ static void fail_in_flight(PANS_ADAPTER a, const char *why)
 }
 
 /*
+ * The crash dump's copy recovers nothing: stornvme's HwResetBus does nothing in its crash
+ * dump mode either (findings/0093). Once the controller is not ready, what is in flight
+ * fails, and so does every later request (no_device()); diskdump gives the dump up.
+ */
+static void dump_lost(PANS_ADAPTER a, const char *why)
+{
+    ans_log("dump: %s: controller %s, no more writes", why,
+            state_name(ans_get_state(&a->core)));
+    a->disk_present = false;
+    for (ULONG tag = 0; tag < ANS_IO_DEPTH; tag++) {
+        PSCSI_REQUEST_BLOCK srb = a->tags[tag];
+
+        if (srb) {
+            a->tags[tag] = NULL;
+            complete(a, srb, SRB_STATUS_ERROR);
+        }
+    }
+}
+
+/*
  * After a call into the core: when the controller stopped being ready. Under the lock.
  * A crash stopped it on the spot, so what was in flight is completed now. A failed
  * conversation with the coprocessor left it running, its DMA perhaps still going, so
@@ -263,7 +286,9 @@ static void after_core(PANS_ADAPTER a, const char *why)
 {
     enum ans_state s = ans_get_state(&a->core);
 
-    if (a->disk_present && s != ANS_READY) {
+    if (a->dump && a->disk_present && s != ANS_READY) {
+        dump_lost(a, why);
+    } else if (a->disk_present && s != ANS_READY) {
         ans_log("%s: controller went from ready to %s: recovering", why, state_name(s));
         a->disk_present = false;
         a->recovering = true;
@@ -283,6 +308,10 @@ static void controller_fatal(PANS_ADAPTER a, const char *why)
 {
     if (!a->disk_present || !ans_fatal(&a->core))
         return;
+    if (a->dump) {
+        dump_lost(a, "CSTS says the controller failed");
+        return;
+    }
     ans_log("%s: CSTS says the controller failed: recovering", why);
     a->disk_present = false;
     a->recovering = true;
@@ -1174,6 +1203,75 @@ static void execute_protocol(PANS_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
 }
 
 /* --------------------------------------------------------------------------------- */
+/* The crash dump's copy: requests (findings/0093)                                     */
+
+/*
+ * diskdump sends one request at a time and calls HwInterrupt every few microseconds until
+ * it is completed (findings/0091 conclusion 2): INQUIRY, START STOP UNIT, READ CAPACITY,
+ * the WRITEs, SYNCHRONIZE CACHE, then SRB_FUNCTION_SHUTDOWN. There is no lock and no
+ * other processor; only the shutdown waits, polling.
+ */
+static void dump_start_io(PANS_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
+{
+    struct start st;
+
+    switch (srb->Function) {
+        case SRB_FUNCTION_EXECUTE_SCSI:
+            st.srb = srb;
+            st.sg = srb->DataTransferLength ? StorPortGetScatterGatherList(a, srb) : NULL;
+            st.to_worker = false;
+            sync_start_scsi(a, &st);
+            if (st.to_worker) {
+                /* needs admin commands, which only the worker runs; diskdump sends none */
+                ans_log("dump: LUN %u opcode 0x%02x needs admin commands: refused", srb->Lun,
+                        srb->Cdb[0]);
+                complete(a, srb, SRB_STATUS_INVALID_REQUEST);
+            }
+            break;
+
+        case SRB_FUNCTION_SHUTDOWN:
+            /* the end of the dump: stornvme brings the controller down here, in dump mode only */
+            if (a->disk_present) {
+                ans_log("dump: shutdown: bringing the controller down");
+                a->disk_present = false;
+                ans_stop(&a->core);
+                copy_stats(a);
+                ans_log("dump: controller %s", state_name(ans_get_state(&a->core)));
+                set_phase(a, ANS_PHASE_STOPPED);
+            }
+            complete(a, srb, SRB_STATUS_SUCCESS);
+            break;
+
+        case SRB_FUNCTION_FLUSH:
+            complete(a, srb, SRB_STATUS_SUCCESS);
+            break;
+
+        default:
+            complete(a, srb, SRB_STATUS_INVALID_REQUEST);
+            break;
+    }
+}
+
+/* diskdump's poll: completions and the coprocessor's messages (no DPC runs in a dump). */
+static BOOLEAN dump_interrupt(PANS_ADAPTER a)
+{
+    uint32_t stray;
+    BOOLEAN handled;
+
+    if (!a->disk_present)
+        return FALSE;
+    stray = ans_get_stats(&a->core)->stray_completions;
+    handled = ans_isr(&a->core, io_done, a) ? TRUE : FALSE;
+    ans_mbox_service(&a->core);
+    if (ans_get_stats(&a->core)->stray_completions != stray)
+        controller_fatal(a, "a completion nobody waits for");
+    if (a->disk_present && ans_get_state(&a->core) != ANS_READY)
+        dump_lost(a, "poll");
+    copy_stats(a);
+    return handled;
+}
+
+/* --------------------------------------------------------------------------------- */
 /* Storport entry points                                                               */
 
 /*
@@ -1200,6 +1298,10 @@ BOOLEAN AnsStartIo(PVOID dev, PSCSI_REQUEST_BLOCK srb)
 {
     PANS_ADAPTER a = dev;
 
+    if (a->dump) {
+        dump_start_io(a, srb);
+        return TRUE;
+    }
     switch (srb->Function) {
         case SRB_FUNCTION_EXECUTE_SCSI:
             execute_scsi(a, srb);
@@ -1279,14 +1381,20 @@ BOOLEAN AnsStartIo(PVOID dev, PSCSI_REQUEST_BLOCK srb)
 BOOLEAN AnsInterrupt(PVOID dev)
 {
     PANS_ADAPTER a = dev;
-    LONG mbox = a->env.mbox_reads;
-    LONG done = a->env.completions;
-    uint32_t stray = ans_get_stats(&a->core)->stray_completions;
-    BOOLEAN handled = ans_isr(&a->core, io_done, a) ? TRUE : FALSE;
-    LONG dm = a->env.mbox_reads - mbox;
-    LONG dc = a->env.completions - done;
-    bool early = a->phase == ANS_PHASE_FOUND;
-    bool wanted;
+    LONG mbox, done, dm, dc;
+    uint32_t stray;
+    BOOLEAN handled;
+    bool early, wanted;
+
+    if (a->dump)
+        return dump_interrupt(a);
+    mbox = a->env.mbox_reads;
+    done = a->env.completions;
+    stray = ans_get_stats(&a->core)->stray_completions;
+    handled = ans_isr(&a->core, io_done, a) ? TRUE : FALSE;
+    dm = a->env.mbox_reads - mbox;
+    dc = a->env.completions - done;
+    early = a->phase == ANS_PHASE_FOUND;
 
     if (ans_get_stats(&a->core)->stray_completions != stray) /* looked at here too (0xcc84) */
         controller_fatal(a, "a completion nobody waits for");
@@ -1369,6 +1477,14 @@ BOOLEAN AnsResetBus(PVOID dev, ULONG path)
 
     ans_log_add(ANS_LC_RESETS, 1);
     ans_log("reset bus %u", path);
+    if (a->dump) {
+        /*
+         * diskdump calls it once when it opens the disk, and after a request timed out:
+         * stornvme does nothing here in its crash dump mode (0x12e60), nor does this copy
+         * (findings/0093).
+         */
+        return TRUE;
+    }
     /*
      * BusResetHoldTime is 0 (fill_config()): Storport resumes the queues when this returns,
      * and the recovery is only queued. Nothing new reaches a hung controller meanwhile; the
@@ -1408,6 +1524,8 @@ static void stop_for_pnp(PANS_ADAPTER a)
     enum ans_state s;
 
     wait_worker_idle(a);
+    /* after a removal this memory goes back: the dump copy must not take it (findings/0093) */
+    a->handoff.magic = 0;
     ans_env_enter(&a->env);
     a->disk_present = false;
     s = ans_get_state(&a->core);
@@ -1469,6 +1587,9 @@ AnsAdapterControl(PVOID dev, SCSI_ADAPTER_CONTROL_TYPE type, PVOID parameters)
 {
     PANS_ADAPTER a = dev;
 
+    /* diskdump never calls it (findings/0091 conclusion 8); the stop paths are not for a dump */
+    if (a && a->dump && type != ScsiQuerySupportedControlTypes)
+        return ScsiAdapterControlUnsuccessful;
     switch (type) {
         case ScsiQuerySupportedControlTypes: {
             /*
@@ -1723,6 +1844,8 @@ BOOLEAN AnsInitialize(PVOID dev)
 {
     PANS_ADAPTER a = dev;
 
+    if (a->dump) /* the controller came up in HwFindAdapter already */
+        return a->disk_present ? TRUE : FALSE;
     if (!a->dpc_ready) { /* once: a second HwInitialize could find it queued */
         StorPortInitializeDpc(a, &a->dpc, AnsDpc);
         a->dpc_ready = true;
@@ -1932,6 +2055,159 @@ static void set_features(PVOID dev)
         ans_log("find: StorPortSetFeatureList failed (0x%x)", r);
 }
 
+/* --------------------------------------------------------------------------------- */
+/* The crash dump's copy: finding the adapter (findings/0093)                          */
+
+/*
+ * For the crash dump's copy: where the core and the registers are, and what _DSD said.
+ * Storport copies the pointer when it builds the dump stack, and clears the configuration
+ * at every start of the device: set at every HwFindAdapter (findings/0091 conclusion 3).
+ */
+static void fill_handoff(PANS_ADAPTER a, PPORT_CONFIGURATION_INFORMATION config)
+{
+    struct ans_handoff *h = &a->handoff;
+    ULONG i;
+
+    h->magic = 0;
+    h->version = ANS_HANDOFF_VERSION;
+    h->size = sizeof(*h);
+    h->core_size = sizeof(struct ans_core);
+    h->adapter_size = sizeof(ANS_ADAPTER);
+    for (i = 0; i + 1 < ANS_HANDOFF_BUILD && BUILD[i]; i++)
+        h->build[i] = BUILD[i];
+    h->build[i] = '\0';
+    h->core = &a->core;
+    for (i = 0; i < ANS_RGN_COUNT; i++) {
+        h->base[i] = a->env.base[i];
+        h->length[i] = a->env.length[i];
+    }
+    h->sart_version = a->config.sart_version;
+    h->ioq_registers = a->config.ioq_registers;
+    h->magic = ANS_HANDOFF_MAGIC;
+    config->MiniportDumpData = h;
+}
+
+/* Left by a copy of this very build (findings/0091 conclusion 5). */
+static bool handoff_ok(const struct ans_handoff *h)
+{
+    ULONG i;
+
+    if (!h) {
+        ans_log("dump: the driver left nothing for its dump copy");
+        return false;
+    }
+    if (h->magic != ANS_HANDOFF_MAGIC || h->version != ANS_HANDOFF_VERSION ||
+        h->size != sizeof(*h) || h->core_size != sizeof(struct ans_core) ||
+        h->adapter_size != sizeof(ANS_ADAPTER) || !h->core) {
+        ans_log("dump: what the driver left (%08x, version %u, sizes %u %u %u) is not this "
+                "build's",
+                h->magic, h->version, h->size, h->core_size, h->adapter_size);
+        return false;
+    }
+    for (i = 0; i < ANS_HANDOFF_BUILD; i++)
+        if (h->build[i] != BUILD[i] || !BUILD[i])
+            break;
+    if (i == ANS_HANDOFF_BUILD || h->build[i] != BUILD[i]) {
+        ans_log("dump: the driver is another build than this copy");
+        return false;
+    }
+    return true;
+}
+
+/*
+ * The disks as the normal copy showed them to Windows: the block numbers diskdump writes to
+ * are theirs (findings/0091 conclusion 16).
+ */
+static bool same_disks(PANS_ADAPTER a, const struct ans_core *was)
+{
+    const struct ans_info *now = ans_get_info(&a->core);
+    const struct ans_info *before = ans_get_info(was);
+
+    if (now->nn != before->nn) {
+        ans_log("dump: %u namespaces, %u before", now->nn, before->nn);
+        return false;
+    }
+    for (uint32_t nsid = 1; nsid <= now->nn && nsid <= ANS_MAX_LUNS; nsid++) {
+        const struct ans_ns *n = ans_get_ns(&a->core, nsid);
+        const struct ans_ns *b = ans_get_ns(was, nsid);
+
+        if (!n != !b || (n && (n->blocks != b->blocks || n->block_size != b->block_size))) {
+            ans_log("dump: namespace %u is not as it was", nsid);
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
+ * HwFindAdapter of the crash dump's copy, called at the crash on one processor with
+ * interrupts off (findings/0091 conclusion 2). The controller is brought down the normal way
+ * (queues deleted, NVMe shutdown, CC.EN off, the coprocessor asleep, RUN off, the reset)
+ * from wherever the normal copy left it, and up again with what stornvme sends in its crash
+ * dump mode, in the normal copy's memory, all polling (findings/0091 conclusion 16 and the
+ * user's decision of 2026-11-24; findings/0093). No dump when the coprocessor does not go to
+ * sleep (it would not start again, R47) or the controller does not come up. Hibernation and
+ * resume: refused; marking the dump stack's memory for hibernation: nothing touched.
+ */
+static ULONG dump_find(PANS_ADAPTER a, PPORT_CONFIGURATION_INFORMATION config)
+{
+    const struct ans_handoff *h = config->MiniportDumpData;
+    int r;
+
+    a->dump = true;
+    a->env.dev = a;
+    a->env.dump = true;
+    ans_log("dump: ans build %s loaded for dump mode %u", BUILD, config->DumpMode);
+    if (config->DumpMode == DUMP_MODE_MARK_MEMORY)
+        return SP_RETURN_FOUND; /* while hibernating: the controller stays the normal copy's */
+    if (config->DumpMode != DUMP_MODE_CRASH) {
+        ans_log("dump: only crash dumps are supported, no hibernation: refused");
+        set_phase(a, ANS_PHASE_REFUSED);
+        return SP_RETURN_NOT_FOUND;
+    }
+    if (!handoff_ok(h)) {
+        ans_log("dump: no dump");
+        set_phase(a, ANS_PHASE_REFUSED);
+        return SP_RETURN_NOT_FOUND;
+    }
+    for (ULONG i = 0; i < ANS_RGN_COUNT; i++) {
+        a->env.base[i] = h->base[i];
+        a->env.length[i] = h->length[i];
+    }
+
+    set_phase(a, ANS_PHASE_STARTING);
+    ans_takeover(&a->core, h->core, &a->env);
+    ans_stop(&a->core);
+    a->config.ioq_registers = h->ioq_registers;
+    a->config.sart_version = h->sart_version;
+    a->config.io_depth = ANS_IO_DEPTH;
+    a->config.max_transfer = ANS_MAX_TRANSFER_BYTES;
+    a->config.steps = ANS_START_STORNVME_DUMP;
+    a->config.write_cache = ANS_WC_LEAVE;
+    a->config.identify = ANS_IDENTIFY_ALL;
+    r = ans_start(&a->core, &a->env, &a->config);
+    copy_stats(a);
+    if (r != ANS_OK) {
+        ans_log("dump: the controller did not come up (%d), controller %s: no dump", r,
+                state_name(ans_get_state(&a->core)));
+        set_phase(a, ANS_PHASE_START_FAILED);
+        return SP_RETURN_ERROR;
+    }
+    if (!same_disks(a, h->core)) {
+        ans_log("dump: the disks changed: no dump");
+        ans_stop(&a->core);
+        set_phase(a, ANS_PHASE_START_FAILED);
+        return SP_RETURN_ERROR;
+    }
+    refresh_luns(a);
+    a->disk_present = true;
+    fill_config(config);
+    a->found = true;
+    set_phase(a, ANS_PHASE_UP);
+    ans_log("dump: controller up again, %u namespaces", a->ctrl.nluns);
+    return SP_RETURN_FOUND;
+}
+
 ULONG
 AnsFindAdapter(PVOID dev, PVOID context, PVOID bus, PCHAR argument,
                PPORT_CONFIGURATION_INFORMATION config, PBOOLEAN again)
@@ -1945,13 +2221,9 @@ AnsFindAdapter(PVOID dev, PVOID context, PVOID bus, PCHAR argument,
     UNREFERENCED_PARAMETER(bus);
     UNREFERENCED_PARAMETER(again);
 
-    /* The dump_ copy of the driver (crash dump, hibernation): not in this version. */
-    if (config->DumpMode != 0 || dump_argument(argument)) {
-        ans_log("find: ans build %s loaded for a crash dump or hibernation (mode %u): "
-                "not supported, refused", BUILD, config->DumpMode);
-        set_phase(a, ANS_PHASE_REFUSED);
-        return SP_RETURN_NOT_FOUND;
-    }
+    /* The dump_ copy of the driver (crash dump, hibernation) */
+    if (config->DumpMode != 0 || dump_argument(argument))
+        return dump_find(a, config);
 
     ans_log_keep(dev);
     ans_log("find: ans build %s", BUILD);
@@ -2010,6 +2282,7 @@ AnsFindAdapter(PVOID dev, PVOID context, PVOID bus, PCHAR argument,
     r = StorPortSetAdapterBusType(dev, ANS_BUS_TYPE_NVME);
     if (r != STOR_STATUS_SUCCESS)
         ans_log("find: StorPortSetAdapterBusType failed (0x%x)", r);
+    fill_handoff(a, config);
 
     a->found = true;
     set_phase(a, ANS_PHASE_FOUND);

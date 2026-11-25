@@ -36,11 +36,14 @@
  * Only those call the core's calls that wait or allocate; there the environment gives
  * the lock up while it waits or allocates. Once Storport has disconnected the interrupt
  * (ScsiStopAdapter for a stop or a removal), the lock takes nothing and nothing else runs.
+ * The crash dump's copy of the driver has no lock, no interrupts and no clock of Storport's:
+ * one processor, one call at a time, waits spin (findings/0091 conclusion 2).
  */
 struct ans_env {
     void *dev;                                /* the device extension */
     volatile UCHAR *base[ANS_RGN_COUNT];      /* mapped _CRS memory ranges, in order */
     ULONG length[ANS_RGN_COUNT];
+    bool dump;                                /* the crash dump's copy (findings/0093) */
     bool passive;                             /* the lock was taken by ans_env_enter() */
     STOR_LOCK_HANDLE lock;
     STOR_EVENT wake;                          /* set by the DPC after every interrupt */
@@ -74,6 +77,29 @@ struct ans_srb_ext {
 /* A tag the worker uses for a command of its own on the I/O queue. */
 #define ANS_TAG_WORKER ((PSCSI_REQUEST_BLOCK)(ULONG_PTR)1)
 
+/*
+ * What this copy of the driver leaves for its crash dump copy (findings/0093). HwFindAdapter
+ * puts the address into PORT_CONFIGURATION_INFORMATION.MiniportDumpData; Storport copies the
+ * pointer when the dump stack is built and hands it to the dump copy's HwFindAdapter. The dump
+ * copy is the same file loaded once more, and takes nothing from another build.
+ */
+#define ANS_HANDOFF_MAGIC   0x66446e41u /* "AnDf" */
+#define ANS_HANDOFF_VERSION 1
+#define ANS_HANDOFF_BUILD   48
+struct ans_handoff {
+    ULONG magic;                         /* written last */
+    ULONG version;
+    ULONG size;                          /* sizeof(struct ans_handoff) */
+    ULONG core_size;                     /* sizeof(struct ans_core) */
+    ULONG adapter_size;                  /* sizeof(ANS_ADAPTER) */
+    char build[ANS_HANDOFF_BUILD];       /* the build id of the copy that filled it in */
+    const struct ans_core *core;         /* that copy's core */
+    volatile UCHAR *base[ANS_RGN_COUNT]; /* its mapped ranges, which the dump copy uses too */
+    ULONG length[ANS_RGN_COUNT];
+    uint32_t sart_version;               /* from _DSD, which the dump copy cannot evaluate */
+    bool ioq_registers;
+};
+
 typedef struct _ANS_ADAPTER {
     struct ans_env env;
     struct ans_core core;
@@ -81,6 +107,8 @@ typedef struct _ANS_ADAPTER {
     enum ans_phase phase;                /* where the adapter stands (log.h); also in the log */
     bool found;                          /* HwFindAdapter succeeded once */
     bool disk_present;                   /* the controller is up: SCSI answers for the disks */
+    bool dump;                           /* this is the crash dump's copy (findings/0093) */
+    struct ans_handoff handoff;          /* what this copy leaves for its crash dump copy */
 
     /* the namespaces as LUNs, and what the SCSI layer reads; under the interrupt lock */
     struct ans_scsi_ctrl ctrl;
@@ -119,5 +147,12 @@ typedef struct _ANS_ADAPTER {
     PUCHAR bounce;
     PHYSICAL_ADDRESS bounce_pa;
 } ANS_ADAPTER, *PANS_ADAPTER;
+
+/*
+ * The crash dump's copy gets its device extension from diskdump's 64 KiB heap, which also
+ * holds diskdump's own context (about 1.2 KiB) and the block headers (findings/0091
+ * conclusion 2): larger, and no dump could be written.
+ */
+C_ASSERT(sizeof(ANS_ADAPTER) <= 60u * 1024u);
 
 #endif

@@ -7,15 +7,15 @@ the SiliconNT repository (`docs/DESIGN.md`).
 
 | Directory | Device | State |
 |---|---|---|
-| `ans/` | Internal disk controller, `ACPI\SLNT0001` | Storport miniport: starts the controller's coprocessor, shows every namespace to Windows as a disk, reads, writes, flushes and deallocates, answers SCSI and NVMe pass-through requests as Windows's own NVMe driver does, and brings the controller down and up again after a command times out. Not yet run on a Mac. No crash dump or hibernation. |
+| `ans/` | Internal disk controller, `ACPI\SLNT0001` | Storport miniport: starts the controller's coprocessor, shows every namespace to Windows as a disk, reads, writes, flushes and deallocates, answers SCSI and NVMe pass-through requests as Windows's own NVMe driver does, and brings the controller down and up again after a command times out. Writes a crash dump: the crash dump's copy of the driver brings the controller down and up again by polling and writes through it. Not yet run on a Mac. No hibernation. |
 
 `ans/` in more detail:
 
 | Path | What |
 |---|---|
-| `ans/core/` | Everything that talks to the controller (coprocessor, mailbox, SART, NVMe queues, reset), from m1n1 v1.9.9's MIT files (`LICENSE.m1n1`). Plain C with no operating system in it: the same code runs in the m1n1 test guest and the firmware. It sends any NVMe command its caller gives it; what it sends by itself at a start is the caller's choice (`ans_config.steps`): only what everyone needs (the firmware), or also what Windows's own NVMe driver sends (the miniport), and whether a start that recovers the controller identifies it again (`ans_config.identify`). `ans_core.h` and `ans_env.h` are its interface. |
+| `ans/core/` | Everything that talks to the controller (coprocessor, mailbox, SART, NVMe queues, reset), from m1n1 v1.9.9's MIT files (`LICENSE.m1n1`). Plain C with no operating system in it: the same code runs in the m1n1 test guest and the firmware. It sends any NVMe command its caller gives it; what it sends by itself at a start is the caller's choice (`ans_config.steps`): only what everyone needs (the firmware), or also what Windows's own NVMe driver sends (the miniport, and less of it in the crash dump's copy), and whether a start that recovers the controller identifies it again (`ans_config.identify`). `ans_takeover()` lets the crash dump's copy take over a core the other copy left anywhere. `ans_core.h` and `ans_env.h` are its interface. |
 | `ans/core/test/` | The model test: the core against a fake controller on the host. |
-| `ans/miniport.c` | Storport's entry points, and the worker that runs admin commands and recovers the controller. |
+| `ans/miniport.c` | Storport's entry points, the worker that runs admin commands and recovers the controller, and the crash dump's copy. |
 | `ans/env_storport.c` | The core's environment on Windows (registers, memory for the device, waiting, the log). |
 | `ans/scsi.c` | What each namespace's disk answers to SCSI commands, as `stornvme.sys` answers. |
 | `ans/protocol.c` | NVMe requests from Windows: protocol-specific queries, temperature, firmware, `IOCTL_STORAGE_PROTOCOL_COMMAND`. |

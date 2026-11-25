@@ -10,6 +10,8 @@
 
     The driver's log names the build: the commit of this repository (12 hex digits),
     with "_dirty" appended when the working tree has changes. Without git it is left out.
+    The time of the build (UTC) goes into the driver too: its crash dump copy compares it
+    with the running copy's, so two builds of one commit are told apart (findings/0093).
 
     Output (everything under out\ is generated and deleted at the start of each build):
       out\ans\ans.sys, out\ans\ans.inf    the unsigned driver package
@@ -46,6 +48,9 @@ if (Get-Command git -ErrorAction SilentlyContinue) {
 }
 $buildIdArg = if ($buildId) { "`"/p:AnsBuildId=$buildId`"" } else { '' }
 Write-Host "Build id: $(if ($buildId) { $buildId } else { '(none)' })"
+# The build time (see above). The WDK compiles with /d1nodatetime: no __DATE__, __TIME__.
+$buildTime = (Get-Date).ToUniversalTime().ToString("yyyyMMdd'T'HHmmss'Z'")
+Write-Host "Build time: $buildTime"
 
 Use-Ewdk $IsoPath {
     param($root)
@@ -59,7 +64,7 @@ Use-Ewdk $IsoPath {
 call "${root}BuildEnv\SetupBuildEnv.cmd" amd64 >nul 2>&1
 @echo off
 where msbuild >nul 2>&1 || (echo msbuild.exe not found after SetupBuildEnv.cmd & exit /b 1)
-msbuild "$project" /nologo /m:1 /v:minimal "/p:Configuration=Release" "/p:Platform=ARM64" "/p:OutDir=$build\bin\$name\\" "/p:IntDir=$build\obj\$name\\" "/p:PackageDir=$out\$name\\" "/flp:LogFile=$build\msbuild-$name.log;Verbosity=normal" $buildIdArg
+msbuild "$project" /nologo /m:1 /v:minimal "/p:Configuration=Release" "/p:Platform=ARM64" "/p:OutDir=$build\bin\$name\\" "/p:IntDir=$build\obj\$name\\" "/p:PackageDir=$out\$name\\" "/flp:LogFile=$build\msbuild-$name.log;Verbosity=normal" "/p:AnsBuildTime=$buildTime" $buildIdArg
 exit /b %ERRORLEVEL%
 "@ | Set-Content -LiteralPath $cmdFile -Encoding Ascii
         Invoke-Checked 'cmd.exe' @('/d', '/c', $cmdFile)

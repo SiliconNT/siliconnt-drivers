@@ -3,7 +3,8 @@
   ans.sys and its INF, built with the EWDK (see ../build.ps1).
   WDK test signing and Inf2Cat are off: ../sign.ps1 makes and signs the catalog.
   The core (core/) is compiled in from its sources, the same files core/ans_core.vcxproj
-  and the model test build. AnsBuildId (build.ps1 passes the commit) goes into the log.
+  and the model test build. AnsBuildId (build.ps1 passes the commit) goes into the log;
+  AnsBuildTime (build.ps1 passes the build time) into what the crash dump's copy compares.
 -->
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup Label="ProjectConfigurations">
@@ -36,6 +37,7 @@
       <WarningLevel>Level4</WarningLevel>
       <TreatWarningAsError>true</TreatWarningAsError>
       <PreprocessorDefinitions Condition="'$(AnsBuildId)' != ''">ANS_BUILD_ID=$(AnsBuildId);%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions Condition="'$(AnsBuildTime)' != ''">ANS_BUILD_TIME=$(AnsBuildTime);%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <Link>
       <AdditionalDependencies>%(AdditionalDependencies);$(DDK_LIB_PATH)storport.lib</AdditionalDependencies>

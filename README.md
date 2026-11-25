@@ -63,7 +63,9 @@ powershell -ExecutionPolicy Bypass -File .\sign.ps1
 (`/os:10_GE_ARM64`) and signs the catalog. Both print the SHA-256 of what they made.
 `build.ps1` writes the commit into the driver (it shows in the driver's log), with
 `_dirty` after it when the working tree has changes: build packages that go onto a Mac
-from a clean, committed tree. Every build gives a `.sys` with a different SHA-256.
+from a clean, committed tree. It also writes the build time (UTC): the driver's crash
+dump copy takes over only from a running copy of the same build, commit and build time
+alike. Every build gives a `.sys` with a different SHA-256.
 
 Output, all under `out\` (deleted and remade by every build):
 

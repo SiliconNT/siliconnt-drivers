@@ -87,12 +87,12 @@ struct ans_srb_ext {
 #define ANS_HANDOFF_VERSION 1
 #define ANS_HANDOFF_BUILD   48
 struct ans_handoff {
-    ULONG magic;                         /* written last */
+    volatile ULONG magic;                /* 0 while the rest changes; set last, with release */
     ULONG version;
     ULONG size;                          /* sizeof(struct ans_handoff) */
     ULONG core_size;                     /* sizeof(struct ans_core) */
     ULONG adapter_size;                  /* sizeof(ANS_ADAPTER) */
-    char build[ANS_HANDOFF_BUILD];       /* the build id of the copy that filled it in */
+    char build[ANS_HANDOFF_BUILD];       /* build id and compile time of the copy that filled it */
     const struct ans_core *core;         /* that copy's core */
     volatile UCHAR *base[ANS_RGN_COUNT]; /* its mapped ranges, which the dump copy uses too */
     ULONG length[ANS_RGN_COUNT];

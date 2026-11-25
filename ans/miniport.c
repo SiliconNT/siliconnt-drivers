@@ -47,6 +47,17 @@
 #else
 #define BUILD "(no build id)"
 #endif
+/*
+ * What the crash dump's copy compares to be sure it is the same build as the normal copy
+ * (handoff_ok()): the build id and the build time build.ps1 passes, so two builds of one
+ * commit differ too: both "_dirty", or both without git. (The WDK compiles with
+ * /d1nodatetime: there is no __DATE__ or __TIME__.)
+ */
+#ifdef ANS_BUILD_TIME
+#define HANDOFF_BUILD BUILD " " STR(ANS_BUILD_TIME)
+#else
+#define HANDOFF_BUILD BUILD " (no build time)"
+#endif
 
 /* 'Ansd' in a memory dump. */
 #define ANS_POOL_TAG ((ULONG)('A' | ('n' << 8) | ('s' << 16) | ('d' << 24)))
@@ -1520,6 +1531,8 @@ static void wait_worker_idle(PANS_ADAPTER a)
         ans_log("stop: the worker is still busy after 30 s, going on anyway");
 }
 
+static void withdraw_handoff(PANS_ADAPTER a);
+
 /*
  * ScsiStopAdapter on a stop or removal: PASSIVE_LEVEL, the interrupts disconnected, so
  * the interrupt lock takes nothing and no DPC runs (Storport has flushed them). The
@@ -1532,7 +1545,7 @@ static void stop_for_pnp(PANS_ADAPTER a)
 
     wait_worker_idle(a);
     /* after a removal this memory goes back: the dump copy must not take it (findings/0093) */
-    a->handoff.magic = 0;
+    withdraw_handoff(a);
     ans_env_enter(&a->env);
     a->disk_present = false;
     s = ans_get_state(&a->core);
@@ -1718,6 +1731,7 @@ AnsUnitControl(PVOID dev, SCSI_UNIT_CONTROL_TYPE type, PVOID parameters)
 {
     PANS_ADAPTER a = dev;
 
+    /* diskdump never calls it: the dump copy needs no branch here (findings/0093) */
     switch (type) {
         case ScsiQuerySupportedUnitControlTypes: {
             /* asked once and kept */
@@ -2065,6 +2079,22 @@ static void set_features(PVOID dev)
 /* --------------------------------------------------------------------------------- */
 /* The crash dump's copy: finding the adapter (findings/0093)                          */
 
+C_ASSERT(sizeof(HANDOFF_BUILD) <= ANS_HANDOFF_BUILD);
+
+/*
+ * The handoff changes at every HwFindAdapter and stop, and the crash can come while another
+ * processor is in the middle of that (the device stopped and started again): that processor
+ * is frozen where it is, and the dump copy reads what it left. So the magic goes to 0 before
+ * any other field changes (the barrier after it), and back only after all of them (a release
+ * store); handoff_ok() reads it first, with acquire. Withdrawn before the memory and the
+ * mapped ranges it points to go back.
+ */
+static void withdraw_handoff(PANS_ADAPTER a)
+{
+    WriteULongNoFence(&a->handoff.magic, 0);
+    MemoryBarrier();
+}
+
 /*
  * For the crash dump's copy: where the core and the registers are, and what _DSD said.
  * Storport copies the pointer when it builds the dump stack, and clears the configuration
@@ -2075,14 +2105,13 @@ static void fill_handoff(PANS_ADAPTER a, PPORT_CONFIGURATION_INFORMATION config)
     struct ans_handoff *h = &a->handoff;
     ULONG i;
 
-    h->magic = 0;
+    withdraw_handoff(a);
     h->version = ANS_HANDOFF_VERSION;
     h->size = sizeof(*h);
     h->core_size = sizeof(struct ans_core);
     h->adapter_size = sizeof(ANS_ADAPTER);
-    for (i = 0; i + 1 < ANS_HANDOFF_BUILD && BUILD[i]; i++)
-        h->build[i] = BUILD[i];
-    h->build[i] = '\0';
+    for (i = 0; i < ANS_HANDOFF_BUILD; i++)
+        h->build[i] = i < sizeof(HANDOFF_BUILD) ? HANDOFF_BUILD[i] : '\0';
     h->core = &a->core;
     for (i = 0; i < ANS_RGN_COUNT; i++) {
         h->base[i] = a->env.base[i];
@@ -2090,32 +2119,36 @@ static void fill_handoff(PANS_ADAPTER a, PPORT_CONFIGURATION_INFORMATION config)
     }
     h->sart_version = a->config.sart_version;
     h->ioq_registers = a->config.ioq_registers;
-    h->magic = ANS_HANDOFF_MAGIC;
+    WriteULongRelease(&h->magic, ANS_HANDOFF_MAGIC);
     config->MiniportDumpData = h;
 }
 
-/* Left by a copy of this very build (findings/0091 conclusion 5). */
+/* Left whole by a copy of this very build (findings/0091 conclusion 5, findings/0093). */
 static bool handoff_ok(const struct ans_handoff *h)
 {
-    ULONG i;
+    ULONG magic, i;
 
     if (!h) {
         ans_log("dump: the driver left nothing for its dump copy");
         return false;
     }
-    if (h->magic != ANS_HANDOFF_MAGIC || h->version != ANS_HANDOFF_VERSION ||
+    magic = ReadULongAcquire(&h->magic); /* before any other field: see withdraw_handoff() */
+    if (magic != ANS_HANDOFF_MAGIC || h->version != ANS_HANDOFF_VERSION ||
         h->size != sizeof(*h) || h->core_size != sizeof(struct ans_core) ||
         h->adapter_size != sizeof(ANS_ADAPTER) || !h->core) {
         ans_log("dump: what the driver left (%08x, version %u, sizes %u %u %u) is not this "
                 "build's",
-                h->magic, h->version, h->size, h->core_size, h->adapter_size);
+                magic, h->version, h->size, h->core_size, h->adapter_size);
         return false;
     }
-    for (i = 0; i < ANS_HANDOFF_BUILD; i++)
-        if (h->build[i] != BUILD[i] || !BUILD[i])
+    for (i = 0; i < sizeof(HANDOFF_BUILD); i++)
+        if (h->build[i] != HANDOFF_BUILD[i])
             break;
-    if (i == ANS_HANDOFF_BUILD || h->build[i] != BUILD[i]) {
-        ans_log("dump: the driver is another build than this copy");
+    if (i < sizeof(HANDOFF_BUILD)) {
+        if (h->build[ANS_HANDOFF_BUILD - 1] == '\0')
+            ans_log("dump: the driver is build %s, this copy %s", h->build, HANDOFF_BUILD);
+        else
+            ans_log("dump: the driver is another build than this copy (%s)", HANDOFF_BUILD);
         return false;
     }
     return true;

@@ -18,9 +18,13 @@
 #include "../ans_internal.h"
 #include "env_model.h"
 
+#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__SANITIZE_ADDRESS__)
+#include <sanitizer/asan_interface.h>
+#endif
 
 static int g_failures;
 static int g_checks;
@@ -2198,7 +2202,7 @@ static void test_bad_configuration(void)
     bad[3].sart_version = 5;
     bad[4].io_depth = 0xffffffffu;
     bad[5].max_transfer = ANS_MAX_TRANSFER + 4096;
-    bad[6].steps = (enum ans_start_steps)(ANS_START_STORNVME + 1);
+    bad[6].steps = (enum ans_start_steps)(ANS_START_STORNVME_DUMP + 1);
     bad[7].identify = (enum ans_identify)(ANS_IDENTIFY_CONTROLLER + 1);
     for (int i = 0; i < 8; i++)
         CHECK(ans_start(&r->core, &r->env, &bad[i]) == ANS_ERR_INVALID);
@@ -2250,6 +2254,437 @@ static void test_tcb_invalidation_failure_logged(void)
     CHECK(ans_get_stats(&r->core)->nvmmu_inval_failed == 1);
     stop(r);
     rig_finish(r);
+}
+
+/* ------------------------------------------------------------------------------- */
+/* The crash dump's copy of the driver (findings/0093)                              */
+
+/*
+ * What the crash dump's copy of the Windows driver has: a core of its own and an
+ * environment that polls, on the same controller. The normal copy's core stays as the
+ * crash left it.
+ */
+struct dump {
+    struct ans_env env;
+    struct ans_core core;
+    struct ans_config cfg;
+    struct done_rec d;
+};
+
+static struct dump *dump_new(struct rig *r)
+{
+    struct dump *x = calloc(1, sizeof(*x));
+
+    if (!x) {
+        printf("out of memory\n");
+        exit(2);
+    }
+    env_init(&x->env, &r->f, &x->core);
+    x->env.verbose = g_verbose;
+    x->cfg = r->cfg;
+    x->cfg.steps = ANS_START_STORNVME_DUMP;
+    x->cfg.write_cache = ANS_WC_LEAVE;
+    x->cfg.identify = ANS_IDENTIFY_ALL;
+    return x;
+}
+
+/* The dump's HwFindAdapter: take over, bring the controller down the normal way, and up. */
+static int dump_bring_up(struct rig *r, struct dump *x)
+{
+    ans_takeover(&x->core, &r->core, &x->env);
+    ans_stop(&x->core);
+    return ans_start(&x->core, &x->env, &x->cfg);
+}
+
+/*
+ * diskdump: HwStartIo hands one command over (ret is what the core said), then HwInterrupt
+ * comes every 5 us until the command ends. The NVMe status, or a core error.
+ */
+static int dump_wait(struct rig *r, struct dump *x, int ret)
+{
+    for (int i = 0; ret == ANS_OK && i < 1000 && !x->d.done[0]; i++) {
+        fake_advance(&r->f, 5);
+        fake_tick(&r->f);
+        x->env.no_wait++;
+        ans_isr(&x->core, on_done, &x->d);
+        ans_mbox_service(&x->core);
+        x->env.no_wait--;
+    }
+    if (ret != ANS_OK)
+        return ret;
+    return x->d.done[0] ? x->d.status[0] : ANS_ERR_TIMEOUT;
+}
+
+static int dump_write(struct rig *r, struct dump *x, uint64_t lba, const struct buf *b,
+                      uint32_t blocks)
+{
+    struct ans_segment seg;
+    struct ans_rw rw;
+    int ret;
+
+    seg.addr = b->dva;
+    seg.len = blocks * 4096;
+    rw.write = true;
+    rw.fua = false;
+    rw.nsid = 1;
+    rw.lba = lba;
+    rw.blocks = blocks;
+    rw.segs = &seg;
+    rw.nsegs = 1;
+    memset(&x->d, 0, sizeof(x->d));
+    x->env.no_wait++;
+    ret = ans_rw(&x->core, 0, &rw);
+    x->env.no_wait--;
+    return dump_wait(r, x, ret);
+}
+
+static int dump_flush(struct rig *r, struct dump *x)
+{
+    int ret;
+
+    memset(&x->d, 0, sizeof(x->d));
+    x->env.no_wait++;
+    ret = ans_flush(&x->core, 0, 1);
+    x->env.no_wait--;
+    return dump_wait(r, x, ret);
+}
+
+/*
+ * What every dump test checks at the end. The memory stays with the dump's core, as it does
+ * when the machine restarts after the dump.
+ */
+static void dump_finish(struct rig *r, struct dump *x)
+{
+    CHECK(r->f.violations == r->expected_violations);
+    if (r->f.violations != r->expected_violations)
+        printf("    fake saw %u violations, expected %u; first: %s\n", r->f.violations,
+               r->expected_violations, r->f.first_violation);
+    CHECK(r->env.refused == 0 && x->env.refused == 0);
+    CHECK(r->env.contract_broken == 0 && x->env.contract_broken == 0);
+    /* the dump's copy never asks its environment for device memory, nor gives any back */
+    CHECK(x->env.allocs == 0 && x->env.frees == 0);
+    for (uint32_t i = 0; i < r->f.nblocks; i++)
+        if (r->f.blocks[i].live)
+            free(r->f.blocks[i].va);
+    free(x);
+    free(r);
+}
+
+/* Data a test writes: different in every byte. */
+static void fill(const struct buf *b, uint32_t seed)
+{
+    for (size_t i = 0; i < b->size; i++)
+        ((uint8_t *)b->va)[i] = (uint8_t)(i * 31 + seed);
+}
+
+static bool on_disk(struct rig *r, uint64_t lba, const struct buf *b, uint32_t blocks)
+{
+    for (uint32_t i = 0; i < blocks * 4096; i++)
+        if (fake_ns_byte(&r->f, 1, lba + i / 4096, i % 4096) != ((uint8_t *)b->va)[i])
+            return false;
+    return true;
+}
+
+/* The admin commands the fake saw from its from-th command on. */
+static uint32_t admin_since(struct rig *r, uint32_t from, struct fake_cmd_record *out,
+                            uint32_t max)
+{
+    uint32_t n = 0;
+
+    for (uint32_t i = from; i < r->f.ncmds && n < max; i++)
+        if (r->f.cmds[i].queue == 0)
+            out[n++] = r->f.cmds[i];
+    return n;
+}
+
+/*
+ * The crash comes while the controller runs. The dump's copy brings it down the normal way
+ * (queues deleted, NVMe shutdown, the coprocessor asleep), up again with what stornvme sends
+ * in its crash dump mode, writes, flushes, and brings it down at the end
+ * (SRB_FUNCTION_SHUTDOWN); all in the normal copy's memory, whose core it never writes.
+ */
+static void test_dump_while_running(void)
+{
+    struct rig *r = rig_new(3, true);
+    struct fake *f = &r->f;
+    struct fake_cmd_record c[32];
+    struct done_rec d;
+    struct dump *x;
+    uint32_t live, n0, n;
+
+    r->cfg.steps = ANS_START_STORNVME;
+    CHECK(start(r) == ANS_OK);
+    struct buf a = buf_new(r, 2 * 4096);
+    struct ans_segment s = {a.dva, 2 * 4096};
+    fill(&a, 1);
+    memset(&d, 0, sizeof(d));
+    CHECK(t_rw(r, 7, true, false, 1, 50, 2, &s, 1) == ANS_OK);
+    poll(r, &d);
+    CHECK(d.done[7] && d.status[7] == 0);
+
+    /* the crash: the normal copy stops where it is */
+    struct ans_core *frozen = malloc(sizeof(r->core));
+    if (!frozen)
+        exit(2);
+    memcpy(frozen, &r->core, sizeof(r->core));
+    live = fake_live_env_blocks(f);
+    x = dump_new(r);
+
+    n0 = f->ncmds;
+    ans_takeover(&x->core, &r->core, &x->env);
+    CHECK(ans_get_state(&x->core) == ANS_READY);
+    ans_stop(&x->core);
+    CHECK(ans_get_state(&x->core) == ANS_OFF && ans_can_start(&x->core));
+    CHECK(f->shutdown_done && f->cp == CP_OFF && !f->wedged);
+    CHECK((f->cpu_control & 0x10) == 0 && f->resets == 2);
+    CHECK(fake_sart_entries_in_use(f) == 2);
+    n = admin_since(r, n0, c, 32);
+    CHECK(n == 2 && c[0].opcode == 0x00 && c[1].opcode == 0x04);
+
+    n0 = f->ncmds;
+    CHECK(ans_start(&x->core, &x->env, &x->cfg) == ANS_OK);
+    CHECK(ans_get_state(&x->core) == ANS_READY && f->cp == CP_RUNNING);
+    CHECK(f->run_sets == 2 && f->resets == 3);
+    CHECK(fake_sart_entries_in_use(f) == 2 + 3);
+    /* what stornvme sends in its crash dump mode: no coalescing, arbitration, temperature */
+    n = admin_since(r, n0, c, 32);
+    CHECK(n == 8);
+    CHECK(c[0].opcode == 0x06 && c[0].cdw10 == 1);
+    CHECK(c[1].opcode == 0x06 && c[1].cdw10 == 6 && c[1].nsid == 0xffffffffu);
+    for (uint32_t i = 2; i < 5; i++)
+        CHECK(c[i].opcode == 0x06 && c[i].cdw10 == 0 && c[i].nsid == i - 1);
+    CHECK(c[5].opcode == 0x09 && c[5].cdw10 == 7);
+    CHECK(c[6].opcode == 0x05);
+    CHECK(c[7].opcode == 0x01 && c[7].cdw11 == (1u | (2u << 1) | (1u << 16)));
+    CHECK((f->nvme_cc & 0xffffffu & ~1u) == 0x460000u);
+    CHECK(ans_get_info(&x->core)->blocks == f->nsze);
+    /* the normal copy's memory: nothing new from the environment, its core not written */
+    CHECK(fake_live_env_blocks(f) == live);
+    CHECK(memcmp(frozen, &r->core, sizeof(r->core)) == 0);
+
+    /* the dump: a 32 KiB write, then SYNCHRONIZE CACHE */
+    struct buf b = buf_new(r, 8 * 4096);
+    fill(&b, 9);
+    CHECK(dump_write(r, x, 1000, &b, 8) == 0);
+    CHECK(on_disk(r, 1000, &b, 8));
+    CHECK(on_disk(r, 50, &a, 2)); /* what the normal copy wrote is still there */
+    uint32_t flushes = f->flushes;
+    CHECK(dump_flush(r, x) == 0 && f->flushes == flushes + 1);
+
+    /* SRB_FUNCTION_SHUTDOWN: brought down the normal way again */
+    ans_stop(&x->core);
+    CHECK(ans_get_state(&x->core) == ANS_OFF);
+    CHECK(f->shutdown_done && f->cp == CP_OFF && !f->wedged && (f->cpu_control & 0x10) == 0);
+    CHECK(fake_live_env_blocks(f) == live);
+    CHECK(memcmp(frozen, &r->core, sizeof(r->core)) == 0);
+    free(frozen);
+    dump_finish(r, x);
+}
+
+/* Reads in flight at the crash: brought down with them; none reaches the dump's copy. */
+static void test_dump_io_in_flight(void)
+{
+    struct rig *r = rig_new(3, true);
+    struct fake *f = &r->f;
+    struct done_rec d;
+    struct dump *x;
+
+    r->cfg.steps = ANS_START_STORNVME;
+    CHECK(start(r) == ANS_OK);
+    struct buf rb = buf_new(r, 4 * 4096);
+    f->hang_reads = true;
+    memset(&d, 0, sizeof(d));
+    for (uint16_t t = 0; t < 4; t++) {
+        struct ans_segment rs = {rb.dva + t * 4096u, 4096};
+        CHECK(t_rw(r, t, false, false, 1, t, 1, &rs, 1) == ANS_OK);
+    }
+    poll(r, &d);
+    CHECK(d.count == 0);
+
+    x = dump_new(r);
+    CHECK(dump_bring_up(r, x) == ANS_OK);
+    CHECK(env_logged(&x->env, "stop with commands in flight"));
+    f->hang_reads = false;
+    struct buf b = buf_new(r, 4096);
+    fill(&b, 3);
+    CHECK(dump_write(r, x, 7, &b, 1) == 0 && on_disk(r, 7, &b, 1));
+    CHECK(ans_get_stats(&x->core)->stray_completions == 0);
+    CHECK(d.count == 0);
+    ans_stop(&x->core);
+    CHECK(ans_get_state(&x->core) == ANS_OFF);
+    dump_finish(r, x);
+}
+
+/*
+ * The controller was down before the crash (a shutdown, or a start that failed): its memory
+ * went back to Windows, so the dump's copy has none. No dump, and nothing is started.
+ */
+static void test_dump_controller_stopped(void)
+{
+    for (int how = 0; how < 2; how++) {
+        struct rig *r = rig_new(3, true);
+        struct dump *x;
+
+        r->cfg.steps = ANS_START_STORNVME;
+        if (how == 0) {
+            CHECK(start(r) == ANS_OK);
+            stop(r);
+            CHECK(ans_get_state(&r->core) == ANS_OFF);
+        } else {
+            r->f.silent = true;
+            CHECK(start(r) == ANS_ERR_TIMEOUT);
+            CHECK(ans_get_state(&r->core) == ANS_FAILED);
+        }
+        uint32_t runs = r->f.run_sets;
+        x = dump_new(r);
+        CHECK(dump_bring_up(r, x) == ANS_ERR_NOMEM);
+        CHECK(env_logged(&x->env, "no device memory"));
+        CHECK(r->f.run_sets == runs && (r->f.cpu_control & 0x10) == 0);
+        CHECK(fake_sart_unchanged_iboot(&r->f));
+        dump_finish(r, x);
+    }
+}
+
+/*
+ * The coprocessor does not go to sleep, or crashed (seen first by the dump's copy, or by the
+ * normal copy before the crash): it would never start again (R47). No dump, nothing started.
+ */
+static void test_dump_coprocessor_not_answering(void)
+{
+    for (int how = 0; how < 3; how++) {
+        struct rig *r = rig_new(3, true);
+        struct done_rec d;
+        struct dump *x;
+
+        r->cfg.steps = ANS_START_STORNVME;
+        CHECK(start(r) == ANS_OK);
+        if (how == 0)
+            r->f.no_sleep = true;
+        else
+            r->f.crash_now = true;
+        memset(&d, 0, sizeof(d));
+        for (int i = 0; how == 2 && i < 10 && ans_get_state(&r->core) != ANS_CRASHED; i++)
+            poll(r, &d);
+        CHECK(how != 2 || ans_get_state(&r->core) == ANS_CRASHED);
+        uint32_t runs = r->f.run_sets;
+        x = dump_new(r);
+        CHECK(dump_bring_up(r, x) == ANS_ERR_STATE);
+        CHECK(!ans_can_start(&x->core));
+        CHECK(env_logged(&x->env, "cannot be started again in this boot"));
+        CHECK(r->f.run_sets == runs && (r->f.cpu_control & 0x10) == 0);
+        dump_finish(r, x);
+    }
+}
+
+static jmp_buf g_freeze;
+
+/* Where the crash stops the normal copy: it never comes back. */
+static void freeze_here(struct ans_env *env)
+{
+    (void)env;
+#if defined(__SANITIZE_ADDRESS__)
+    __asan_handle_no_return();
+#endif
+    longjmp(g_freeze, 1);
+}
+
+enum normal_call { CALL_START, CALL_ADMIN, CALL_STOP };
+
+/* One call of the normal copy, stopped in its n-th wait; false when it ended before. */
+static bool frozen_in(struct rig *r, enum normal_call call, uint32_t n)
+{
+    struct ans_nvme_cmd cmd;
+    struct ans_completion cqe;
+
+    r->env.freeze = freeze_here;
+    r->env.freeze_at_wait = r->env.waits + n;
+    if (setjmp(g_freeze)) {
+        r->env.done = NULL;
+        r->env.done_ctx = NULL;
+        return true;
+    }
+    switch (call) {
+        case CALL_START:
+            (void)start(r);
+            break;
+        case CALL_ADMIN:
+            memset(&cmd, 0, sizeof(cmd));
+            cmd.opcode = 0x0a; /* get features: the volatile write cache */
+            cmd.cdw10 = 6;
+            (void)ans_admin(&r->core, &cmd, NULL, 0, 1000000, &cqe);
+            break;
+        case CALL_STOP:
+            stop(r);
+            break;
+    }
+    r->env.freeze_at_wait = 0;
+    return false;
+}
+
+/*
+ * The crash may stop the normal copy anywhere: in every wait of stornvme's start, of an admin
+ * command, of a stop. The dump's copy brings the controller down from there and up again,
+ * and writes. Only in a start, before the coprocessor says it runs, there may be no dump:
+ * its buffers may not have been allocated yet (the dump's copy has only what the normal copy
+ * had), or it is stopped half way through its own start (the fake takes it for wedged, R47).
+ * Then nothing is left running.
+ */
+static void test_dump_anywhere(void)
+{
+    static const enum normal_call calls[] = {CALL_START, CALL_ADMIN, CALL_STOP};
+
+    for (unsigned c = 0; c < 3; c++) {
+        uint32_t k, frozen = 0, lost = 0;
+
+        for (k = 1; k < 400; k++) {
+            struct rig *r = rig_new(3, (k & 1) != 0);
+            struct ans_core *was = malloc(sizeof(r->core));
+            struct dump *x;
+            bool early;
+            int ret;
+
+            if (!was)
+                exit(2);
+            r->cfg.steps = ANS_START_STORNVME;
+            if (calls[c] != CALL_START)
+                CHECK(start(r) == ANS_OK);
+            if (!frozen_in(r, calls[c], k)) { /* fewer waits than k */
+                if (calls[c] != CALL_STOP)
+                    stop(r);
+                free(was);
+                rig_finish(r);
+                break;
+            }
+            frozen++;
+            memcpy(was, &r->core, sizeof(r->core));
+            early = ans_get_state(&r->core) == ANS_STARTING && !r->core.rtkit.booted;
+            x = dump_new(r);
+            ret = dump_bring_up(r, x);
+            if (ret != ANS_OK) {
+                lost++;
+                if (!early)
+                    printf("    call %u, wait %u: dump %d; frozen while state %d, hardware %d, "
+                           "rtkit %d, admin %d\n",
+                           c, k, ret, (int)r->core.state, (int)r->core.hw,
+                           (int)r->core.rtkit.phase, (int)r->core.nvme.admin);
+                CHECK(early);
+                CHECK(ans_get_state(&x->core) != ANS_READY);
+                CHECK((r->f.cpu_control & 0x10) == 0);
+            } else {
+                struct buf b = buf_new(r, 4096);
+                fill(&b, k);
+                CHECK(dump_write(r, x, 3, &b, 1) == 0 && on_disk(r, 3, &b, 1));
+                ans_stop(&x->core);
+                CHECK(ans_get_state(&x->core) == ANS_OFF && !r->f.wedged);
+            }
+            CHECK(memcmp(was, &r->core, sizeof(r->core)) == 0);
+            free(was);
+            dump_finish(r, x);
+        }
+        CHECK(frozen >= 1 && k < 400);
+        if (g_verbose)
+            printf("    call %u: frozen in %u waits, %u without a dump\n", c, frozen, lost);
+    }
 }
 
 /* ------------------------------------------------------------------------------- */
@@ -2327,6 +2762,11 @@ static const struct test tests[] = {
     {"pmgr_not_active", test_pmgr_not_active},
     {"forbidden_register", test_forbidden_register},
     {"tcb_invalidation_failure_logged", test_tcb_invalidation_failure_logged},
+    {"dump_while_running", test_dump_while_running},
+    {"dump_io_in_flight", test_dump_io_in_flight},
+    {"dump_controller_stopped", test_dump_controller_stopped},
+    {"dump_coprocessor_not_answering", test_dump_coprocessor_not_answering},
+    {"dump_anywhere", test_dump_anywhere},
 };
 
 int main(int argc, char **argv)

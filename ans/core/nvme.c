@@ -140,15 +140,70 @@
 /* Device memory                                                                   */
 
 /*
+ * A core that was taken over hands out again what it gave back: the smallest block that
+ * is large enough, zeroed as the environment's would be (ans_env.h).
+ */
+static bool pool_take(struct ans_core *core, size_t size, struct ans_dma *dma)
+{
+    struct ans_pooled *best = NULL;
+
+    for (uint32_t i = 0; i < ANS_POOL_BLOCKS; i++) {
+        struct ans_pooled *p = &core->pool[i];
+
+        if (p->dma.va && !p->in_use && p->dma.size >= size &&
+            (!best || p->dma.size < best->dma.size))
+            best = p;
+    }
+    if (!best)
+        return false;
+    best->in_use = true;
+    for (size_t off = 0; off + 8 <= best->dma.size && off < size; off += 8)
+        ans_dma_write64(core, &best->dma, off, 0);
+    *dma = best->dma;
+    dma->size = size;
+    return true;
+}
+
+static void pool_give(struct ans_core *core, const struct ans_dma *dma)
+{
+    struct ans_pooled *empty = NULL;
+
+    for (uint32_t i = 0; i < ANS_POOL_BLOCKS; i++) {
+        struct ans_pooled *p = &core->pool[i];
+
+        if (p->dma.va == dma->va) {
+            p->in_use = false;
+            return;
+        }
+        if (!p->dma.va && !empty)
+            empty = p;
+    }
+    if (!empty) {
+        ans_log(core, "nvme: no room to keep 0x%llx bytes of device memory, not used again",
+                (unsigned long long)dma->size);
+        return;
+    }
+    empty->dma = *dma;
+    empty->in_use = false;
+}
+
+/*
  * The environment may give up its lock inside ans_env_dma_alloc() and _free(), and
  * the interrupt handler may then run: the core's own record changes only before or
  * after, never half way.
  */
-static bool alloc_dma(struct ans_core *core, struct ans_dma *dma, size_t size)
+bool ans_dma_alloc(struct ans_core *core, size_t size, struct ans_dma *dma)
 {
     struct ans_dma tmp;
 
     dma->va = NULL;
+    if (core->reuse_memory) {
+        if (pool_take(core, size, dma))
+            return true;
+        ans_log(core, "nvme: no device memory of 0x%llx bytes left to use again",
+                (unsigned long long)size);
+        return false;
+    }
     if (!ans_env_dma_alloc(core->env, size, &tmp)) {
         ans_log(core, "nvme: cannot allocate 0x%llx bytes of device memory",
                 (unsigned long long)size);
@@ -164,30 +219,33 @@ static bool alloc_dma(struct ans_core *core, struct ans_dma *dma, size_t size)
     return true;
 }
 
-static void free_dma(struct ans_core *core, struct ans_dma *dma)
+void ans_dma_free(struct ans_core *core, struct ans_dma *dma)
 {
     struct ans_dma tmp = *dma;
 
     if (!tmp.va)
         return;
     dma->va = NULL;
-    ans_env_dma_free(core->env, &tmp);
+    if (core->reuse_memory)
+        pool_give(core, &tmp);
+    else
+        ans_env_dma_free(core->env, &tmp);
 }
 
 static bool alloc_queue(struct ans_core *core, struct ans_nvme_queue_mem *q)
 {
     q->cq_head = 0;
     q->cq_phase = 1;
-    return alloc_dma(core, &q->tcbs, NVME_QUEUE_SIZE * NVMMU_TCB_SIZE) &&
-           alloc_dma(core, &q->cmds, NVME_QUEUE_SIZE * NVME_CMD_SIZE) &&
-           alloc_dma(core, &q->cqes, NVME_QUEUE_SIZE * NVME_CQE_SIZE);
+    return ans_dma_alloc(core, NVME_QUEUE_SIZE * NVMMU_TCB_SIZE, &q->tcbs) &&
+           ans_dma_alloc(core, NVME_QUEUE_SIZE * NVME_CMD_SIZE, &q->cmds) &&
+           ans_dma_alloc(core, NVME_QUEUE_SIZE * NVME_CQE_SIZE, &q->cqes);
 }
 
 static void free_queue(struct ans_core *core, struct ans_nvme_queue_mem *q)
 {
-    free_dma(core, &q->cmds);
-    free_dma(core, &q->tcbs);
-    free_dma(core, &q->cqes);
+    ans_dma_free(core, &q->cmds);
+    ans_dma_free(core, &q->tcbs);
+    ans_dma_free(core, &q->cqes);
 }
 
 static void free_all_memory(struct ans_core *core)
@@ -198,8 +256,8 @@ static void free_all_memory(struct ans_core *core)
     ans_sart_remove_all(core);
     free_queue(core, &nvme->q[ANS_NVME_IOQ]);
     free_queue(core, &nvme->q[ANS_NVME_ADMINQ]);
-    free_dma(core, &nvme->prp);
-    free_dma(core, &nvme->identify);
+    ans_dma_free(core, &nvme->prp);
+    ans_dma_free(core, &nvme->identify);
 }
 
 /* ----------------------------------------------------------------------------- */
@@ -498,6 +556,18 @@ static bool admin_done(struct ans_core *core)
 /* ----------------------------------------------------------------------------- */
 /* Controller steps                                                                */
 
+/* ANS_START_STORNVME or _DUMP: stornvme's commands and its time limits. */
+static bool stornvme_steps(const struct ans_core *core)
+{
+    return core->config.steps != ANS_START_PLAIN;
+}
+
+/* stornvme loaded for a crash dump leaves out what its start sends "not in dump mode". */
+static bool dump_steps(const struct ans_core *core)
+{
+    return core->config.steps == ANS_START_STORNVME_DUMP;
+}
+
 /*
  * How long the core waits, at least as long as it always did (the first is of a stop, the
  * second of a start): what stornvme waits at a start where that is longer (findings/0092
@@ -505,8 +575,7 @@ static bool admin_done(struct ans_core *core)
  */
 static uint32_t admin_timeout(const struct ans_core *core)
 {
-    return core->config.steps == ANS_START_STORNVME && !core->teardown ? NVME_TIMEOUT_STORNVME
-                                                                      : NVME_TIMEOUT;
+    return stornvme_steps(core) && !core->teardown ? NVME_TIMEOUT_STORNVME : NVME_TIMEOUT;
 }
 
 static uint32_t rdy_timeout(const struct ans_core *core, uint32_t floor)
@@ -514,7 +583,7 @@ static uint32_t rdy_timeout(const struct ans_core *core, uint32_t floor)
     uint32_t to = 0;
 
     /* stornvme waits CAP.TO; the controller's own worst case, no shorter than ours was */
-    if (core->config.steps == ANS_START_STORNVME && !core->teardown)
+    if (stornvme_steps(core) && !core->teardown)
         to = (uint32_t)FIELD_GET(NVME_CAP_TO, core->info.cap) * NVME_CAP_TO_STEP;
     return to > floor ? to : floor;
 }
@@ -522,7 +591,7 @@ static uint32_t rdy_timeout(const struct ans_core *core, uint32_t floor)
 static uint32_t shutdown_timeout(const struct ans_core *core)
 {
     /* RTD3E, how long the controller says shutting down takes; stornvme waits that long */
-    if (core->config.steps == ANS_START_STORNVME && core->info.rtd3e > NVME_SHUTDOWN_TIMEOUT)
+    if (stornvme_steps(core) && core->info.rtd3e > NVME_SHUTDOWN_TIMEOUT)
         return core->info.rtd3e;
     return NVME_SHUTDOWN_TIMEOUT;
 }
@@ -561,7 +630,7 @@ static int nvme_ctrl_disable(struct ans_core *core)
 /* stornvme writes CC whole, then stalls, then sets EN (0x140003a40); so does Linux. */
 static int nvme_ctrl_enable(struct ans_core *core)
 {
-    if (core->config.steps == ANS_START_STORNVME) {
+    if (stornvme_steps(core)) {
         uint32_t cc = NVME_CC_STORNVME;
         int r;
 
@@ -842,8 +911,8 @@ static int identify_namespace(struct ans_core *core, uint32_t nsid)
 /*
  * Every namespace up to NN, one by one: Linux does not ask Apple's controllers for the list
  * of active ones either (findings/0090 conclusion 2). One that cannot be identified is left
- * out. The first is the disk: without it the start fails, except with ANS_START_STORNVME
- * (stornvme starts with any namespaces or none).
+ * out. The first is the disk: without it the start fails, except with ANS_START_STORNVME and
+ * _DUMP (stornvme starts with any namespaces or none).
  */
 static int identify_namespaces(struct ans_core *core)
 {
@@ -882,7 +951,7 @@ static int nvme_identify(struct ans_core *core)
         return ANS_OK;
     }
     r = identify_controller(core);
-    if (r == ANS_OK && core->config.steps == ANS_START_STORNVME)
+    if (r == ANS_OK && stornvme_steps(core))
         r = identify_command_set(core);
     if (r == ANS_OK && core->config.identify == ANS_IDENTIFY_ALL)
         r = identify_namespaces(core);
@@ -947,8 +1016,9 @@ static void feature_cmd(struct ans_nvme_cmd *cmd, uint8_t opcode, uint32_t featu
 /*
  * What stornvme sends between the identification and the I/O queues
  * (NVMeControllerInitPart2 0x140004db0): the number of I/O queues, which must be granted;
- * interrupt coalescing (none) and the arbitration burst, whose outcome does not matter. One
- * queue pair only, all Apple's controllers have.
+ * interrupt coalescing (none) and the arbitration burst, whose outcome does not matter, but
+ * not in its crash dump mode (findings/0093). One queue pair only, all Apple's controllers
+ * have.
  */
 static int nvme_before_queues(struct ans_core *core)
 {
@@ -959,7 +1029,7 @@ static int nvme_before_queues(struct ans_core *core)
 
     feature_cmd(&cmd, NVME_ADMIN_CMD_SET_FEATURES, NVME_FEAT_QUEUES, 0);
     r = nvme_admin(core, &cmd, "set number of queues");
-    if (r)
+    if (r || dump_steps(core))
         return r;
     feature_cmd(&cmd, NVME_ADMIN_CMD_SET_FEATURES, NVME_FEAT_COALESCING, 0);
     r = nvme_optional(core, ANS_STEP_COALESCING, &cmd, "set interrupt coalescing", &ok);
@@ -972,9 +1042,10 @@ static int nvme_before_queues(struct ans_core *core)
 /*
  * What it sends once the I/O queues are made (the end of NVMeControllerInitPart2 and
  * NVMeControllerInitPart3 0x140005110): whether the write cache setting can be saved, the
- * over temperature threshold, and the write cache setting again when it cannot be saved and
- * the owner made one. Skipped here, with the reasons in findings/0092: log pages C0h, C1h,
- * feature D0h and the asynchronous event configuration.
+ * over temperature threshold (not in its crash dump mode, findings/0093), and the write cache
+ * setting again when it cannot be saved and the owner made one. Skipped here, with the
+ * reasons in findings/0092: log pages C0h, C1h, feature D0h and the asynchronous event
+ * configuration.
  */
 static int nvme_after_queues(struct ans_core *core)
 {
@@ -985,12 +1056,14 @@ static int nvme_after_queues(struct ans_core *core)
 
     if (r)
         return r;
-    feature_cmd(&cmd, NVME_ADMIN_CMD_GET_FEATURES, NVME_FEAT_TEMPERATURE, 0);
-    r = nvme_optional(core, ANS_STEP_TEMPERATURE, &cmd, "get temperature threshold", &ok);
-    if (r)
-        return r;
-    if (ok)
-        info->temp_threshold = (uint16_t)core->nvme.admin_result;
+    if (!dump_steps(core)) {
+        feature_cmd(&cmd, NVME_ADMIN_CMD_GET_FEATURES, NVME_FEAT_TEMPERATURE, 0);
+        r = nvme_optional(core, ANS_STEP_TEMPERATURE, &cmd, "get temperature threshold", &ok);
+        if (r)
+            return r;
+        if (ok)
+            info->temp_threshold = (uint16_t)core->nvme.admin_result;
+    }
     if (core->config.write_cache != ANS_WC_LEAVE && (info->vwc & 1) && !info->wc_saveable) {
         feature_cmd(&cmd, NVME_ADMIN_CMD_SET_FEATURES, NVME_FEAT_VWC,
                     core->config.write_cache == ANS_WC_ON ? 1 : 0);
@@ -1064,7 +1137,7 @@ static void reset_state(struct ans_core *core)
 /* The capabilities register: the controller's own time limits, and the command sets. */
 static void info_cap(struct ans_core *core)
 {
-    if (core->config.steps == ANS_START_STORNVME)
+    if (stornvme_steps(core))
         core->info.cap = ans_read32(core, ANS_RGN_NVME, NVME_CAP) |
                          ((uint64_t)ans_read32(core, ANS_RGN_NVME, NVME_CAP + 4) << 32);
 }
@@ -1078,8 +1151,8 @@ static int start_steps(struct ans_core *core)
 
     if (!alloc_queue(core, &nvme->q[ANS_NVME_ADMINQ]) ||
         !alloc_queue(core, &nvme->q[ANS_NVME_IOQ]) ||
-        !alloc_dma(core, &nvme->prp, ((size_t)core->config.io_depth + 1) * NVME_PAGE) ||
-        !alloc_dma(core, &nvme->identify, NVME_PAGE)) {
+        !ans_dma_alloc(core, ((size_t)core->config.io_depth + 1) * NVME_PAGE, &nvme->prp) ||
+        !ans_dma_alloc(core, NVME_PAGE, &nvme->identify)) {
         core->hw = ANS_HW_MEMORY;
         return ANS_ERR_NOMEM;
     }
@@ -1147,7 +1220,7 @@ static int start_steps(struct ans_core *core)
     r = nvme_identify(core);
     if (r)
         return r;
-    if (core->config.steps == ANS_START_STORNVME) {
+    if (stornvme_steps(core)) {
         r = nvme_before_queues(core);
         if (r)
             return r;
@@ -1171,7 +1244,7 @@ static int start_steps(struct ans_core *core)
     cmd.cdw10 = 1; /* sq id */
     cmd.cdw10 |= (NVME_QUEUE_SIZE - 1) << 16;
     cmd.cdw11 = NVME_QUEUE_CONTIGUOUS;
-    if (core->config.steps == ANS_START_STORNVME)
+    if (stornvme_steps(core))
         cmd.cdw11 |= NVME_QUEUE_PRIO_MEDIUM; /* as stornvme; no controller with one queue cares */
     cmd.cdw11 |= 1 << 16; /* cq id for this sq */
     r = nvme_admin(core, &cmd, "create sq");
@@ -1187,16 +1260,24 @@ static int start_steps(struct ans_core *core)
         ans_write64_lo_hi(core, ANS_RGN_NVME, NVME_IOQ_CQES, nvme->q[ANS_NVME_IOQ].cqes.dva);
         ans_write64_lo_hi(core, ANS_RGN_NVME, NVME_IOQ_CMDS, nvme->q[ANS_NVME_IOQ].cmds.dva);
     }
-    if (core->config.steps == ANS_START_STORNVME)
+    if (stornvme_steps(core))
         return nvme_after_queues(core);
     return ANS_OK;
 }
 
-/* The controller answers no NVMe commands any more: Linux's apple_nvme_disable(). */
+/*
+ * The controller answers no NVMe commands any more: Linux's apple_nvme_disable(). Or it
+ * was disabled already, by a stop that a core taken over was half way through
+ * (ans_takeover()): CSTS.RDY may not have caught up yet.
+ */
 static bool nvme_dead(struct ans_core *core)
 {
     uint32_t csts = ans_read32(core, ANS_RGN_NVME, NVME_CSTS);
 
+    if (!(ans_read32(core, ANS_RGN_NVME, NVME_CC) & NVME_CC_EN)) {
+        ans_log(core, "nvme: controller disabled already, its queues are left as they are");
+        return true;
+    }
     if ((csts & NVME_CSTS_RDY) && !(csts & NVME_CSTS_CFS))
         return false;
     ans_log(core, "nvme: controller not ready (CSTS 0x%x), its queues are left as they are",
@@ -1234,8 +1315,12 @@ static void ans_teardown(struct ans_core *core)
         if (core->hw >= ANS_HW_NVME_EN && !rtkit_crashed(core) && nvme_ctrl_disable(core))
             clean = false;
     }
-    if (core->hw >= ANS_HW_RTKIT && !rtkit_crashed(core)) {
-        if (!ans_rtkit_sleep(core) ||
+    if (core->hw >= ANS_HW_RTKIT && !rtkit_crashed(core) && core->rtkit.phase != RTKIT_ASLEEP) {
+        /* asked for already: a core taken over half way through a stop (ans_takeover()) */
+        bool asked = core->rtkit.phase == RTKIT_WAIT_QUIESCED ||
+                     core->rtkit.phase == RTKIT_WAIT_SLEEP;
+
+        if ((!asked && !ans_rtkit_sleep(core)) ||
             rtkit_wait(core, rtkit_asleep, RTKIT_ASLEEP, "IOP sleep"))
             clean = false;
     }
@@ -1342,7 +1427,8 @@ int ans_start(struct ans_core *core, struct ans_env *env, const struct ans_confi
         config->max_transfer > ANS_MAX_TRANSFER ||
         (config->sart_version != 0 && config->sart_version != 2 && config->sart_version != 3 &&
          config->sart_version != 4) ||
-        (config->steps != ANS_START_PLAIN && config->steps != ANS_START_STORNVME) ||
+        (config->steps != ANS_START_PLAIN && config->steps != ANS_START_STORNVME &&
+         config->steps != ANS_START_STORNVME_DUMP) ||
         (config->identify != ANS_IDENTIFY_ALL && config->identify != ANS_IDENTIFY_NONE &&
          config->identify != ANS_IDENTIFY_CONTROLLER)) {
         ans_log(core, "ans: bad configuration: io_depth %u max_transfer %u sart_version %u steps %u "
@@ -1473,6 +1559,49 @@ void ans_halt(struct ans_core *core)
     core->nvme.inflight = 0;
     if (core->state != ANS_CRASHED)
         core->state = ANS_FAILED;
+}
+
+/* ans_takeover() copies the core in 64-bit words. */
+typedef char ans_core_size_check[sizeof(struct ans_core) % 8 == 0 ? 1 : -1];
+
+/*
+ * The other copy stopped wherever it was and never runs again (findings/0093): nothing of
+ * what it was doing is waited for. What it left half done that ans_stop() would trip over is
+ * put right here; the rest ans_stop() brings down step by step from where the hardware is.
+ */
+void ans_takeover(struct ans_core *core, const struct ans_core *from, struct ans_env *env)
+{
+    /* plain stores: a structure copy could become a memcpy() call, which the core avoids */
+    const volatile uint64_t *src = (const volatile uint64_t *)from;
+    volatile uint64_t *dst = (volatile uint64_t *)core;
+    enum ans_state was;
+
+    for (size_t i = 0; i < sizeof(*core) / 8; i++)
+        dst[i] = src[i];
+    core->env = env;
+    core->reuse_memory = true;
+    was = core->state;
+
+    /* the call it was inside will not return: it failed */
+    if (core->state == ANS_STARTING || core->state == ANS_STOPPING)
+        core->state = ANS_FAILED;
+    core->teardown = false;
+    core->skip_steps = 0;
+    core->no_answer = 0;
+    /* an admin command nobody waits for any more: slot 0 may still be the controller's */
+    if (core->nvme.admin == ANS_ADMIN_WAITING)
+        core->nvme.admin = ANS_ADMIN_LOST;
+    else if (core->nvme.admin == ANS_ADMIN_DONE)
+        core->nvme.admin = ANS_ADMIN_IDLE;
+    /* a completion queue head moved past the end and not yet wrapped (nvme_handle_cq()) */
+    for (int q = 0; q < ANS_NVME_QUEUES; q++) {
+        if (core->nvme.q[q].cq_head >= NVME_QUEUE_SIZE) {
+            core->nvme.q[q].cq_head = 0;
+            core->nvme.q[q].cq_phase ^= 1;
+        }
+    }
+    ans_log(core, "ans: taken over while %s (hardware step %u), state now %s", state_name(was),
+            (unsigned)core->hw, state_name(core->state));
 }
 
 /*

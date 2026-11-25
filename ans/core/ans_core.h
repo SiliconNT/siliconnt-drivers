@@ -6,7 +6,7 @@
  * through ans_env.h, so the same code runs in the Windows miniport, the m1n1 test
  * guest, the model test on the host and the firmware. SiliconNT findings/0071
  * conclusions 16-24 say why it is built this way, findings/0090 conclusion 3 and
- * findings/0092 what versions 2 to 5 of the interface add.
+ * findings/0092 what versions 2 to 5 of the interface add, findings/0093 version 6.
  *
  * The core sends whatever NVMe command its caller wants; it checks only what the
  * hardware needs (tags, memory described by PRPs, block ranges), not which command it
@@ -29,6 +29,9 @@
  *     ans_start().
  *   - ans_halt() stops the controller's DMA at once, without waiting; ans_stop() then
  *     gives back the memory. The controller cannot be started again in this boot.
+ *   - ans_takeover() takes over a core another copy of the caller left behind, stopped
+ *     wherever it was: the crash dump's copy of the Windows driver. It then brings the
+ *     controller down with ans_stop() and up again with ans_start().
  */
 
 #ifndef ANS_CORE_H
@@ -41,7 +44,7 @@
 #include "sart.h"
 
 /* The interface only grows; environments check this when they need something new. */
-#define ANS_CORE_API_VERSION 5
+#define ANS_CORE_API_VERSION 6
 
 /*
  * Tags 0..61 at this interface. The controller sees them as 1..62: its two queues share
@@ -88,6 +91,9 @@ enum ans_start_steps {
                             UEFI NVMe driver brings a controller up */
     ANS_START_STORNVME,  /* also what Windows's own NVMe driver, stornvme.sys, sends at every
                             start: the Windows miniport */
+    ANS_START_STORNVME_DUMP, /* what stornvme sends when it is loaded for a crash dump: as
+                                ANS_START_STORNVME without interrupt coalescing, arbitration
+                                and the temperature threshold (findings/0093) */
 };
 
 /*
@@ -102,8 +108,8 @@ enum ans_write_cache {
 };
 
 /*
- * What ans_start() asks the controller to identify; ANS_START_STORNVME only, and only when
- * an earlier start has identified everything (otherwise everything is). stornvme identifies
+ * What ans_start() asks the controller to identify; ANS_START_STORNVME and _DUMP only, and
+ * only when an earlier start has identified everything (otherwise everything is). stornvme identifies
  * the namespaces once, when the device starts: a recovery keeps what is known, so that an
  * identify answered wrong then cannot take a disk away (findings/0092 conclusion 7).
  */
@@ -123,8 +129,9 @@ struct ans_config {
                               the controller takes (its MDTS, at most ANS_MAX_TRANSFER);
                               ans_info.max_transfer says how much that is */
     enum ans_start_steps steps; /* 0 (a zeroed configuration): ANS_START_PLAIN */
-    enum ans_write_cache write_cache; /* ANS_START_STORNVME only: what ans_start() sets again */
-    enum ans_identify identify;       /* ANS_START_STORNVME only */
+    enum ans_write_cache write_cache; /* ANS_START_STORNVME and _DUMP only: what ans_start()
+                                         sets again */
+    enum ans_identify identify;       /* ANS_START_STORNVME and _DUMP only */
 };
 
 /*
@@ -273,6 +280,16 @@ enum ans_optional_step {
     ANS_STEP_WRITE_CACHE = 1 << 5, /* set features 06h */
 };
 
+/*
+ * Device memory a core that was taken over (ans_takeover()) keeps when it gives it back,
+ * to hand out again: it may not ask its environment for any.
+ */
+#define ANS_POOL_BLOCKS 16
+struct ans_pooled {
+    struct ans_dma dma; /* dma.size: how large the block is */
+    bool in_use;
+};
+
 struct ans_core {
     enum ans_state state;
     enum ans_hw hw;
@@ -286,6 +303,8 @@ struct ans_core {
     uint32_t skip_steps; /* enum ans_optional_step: commands not answered in the ans_start()
                             now running, left out when it tries again */
     uint32_t no_answer;  /* the one that ended the start now running by not being answered */
+    bool reuse_memory;   /* taken over: device memory only from pool[], never the environment */
+    struct ans_pooled pool[ANS_POOL_BLOCKS];
     struct ans_env *env;
     struct ans_config config;
     struct ans_info info;
@@ -355,6 +374,16 @@ struct ans_core {
  * bringing it down and up again helps. Reads a register.
  *
  * ans_completion_read(), only from inside done: that command's completion.
+ *
+ * ans_takeover() makes *core what *from is, with env as its environment, for a caller that
+ * takes over from another copy of itself which will never run again and may have stopped
+ * anywhere, even half way through a call: the crash dump's copy of the Windows driver, the
+ * other copy frozen by the crash (findings/0093). from is only read. A call from was inside
+ * counts as failed (ANS_FAILED). From then on the core asks env for no device memory: what
+ * ans_stop() gives back it keeps, and ans_start() takes from that, each block at least as
+ * large as asked and zeroed, or fails with ANS_ERR_NOMEM. The caller brings the controller
+ * down with ans_stop() (the coprocessor put to sleep first, so that it starts again), looks
+ * at ans_can_start(), and brings it up with ans_start().
  */
 int ans_probe(struct ans_core *core, struct ans_env *env);
 int ans_start(struct ans_core *core, struct ans_env *env, const struct ans_config *config);
@@ -376,6 +405,7 @@ void ans_completion_read(struct ans_core *core, int status, struct ans_completio
 bool ans_fatal(struct ans_core *core);
 bool ans_isr(struct ans_core *core, ans_done_fn *done, void *ctx);
 void ans_mbox_service(struct ans_core *core);
+void ans_takeover(struct ans_core *core, const struct ans_core *from, struct ans_env *env);
 
 enum ans_state ans_get_state(const struct ans_core *core);
 const struct ans_info *ans_get_info(const struct ans_core *core);

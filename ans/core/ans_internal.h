@@ -114,6 +114,14 @@ static ANS_INLINE void ans_write64_lo_hi(struct ans_core *core, enum ans_region 
 }
 
 /*
+ * Device memory for the core (nvme.c): from the environment, or once the core was taken
+ * over, from what it gave back before (ans_takeover()). Only inside ans_start() and
+ * ans_stop(). ans_dma_free() clears dma->va.
+ */
+bool ans_dma_alloc(struct ans_core *core, size_t size, struct ans_dma *dma);
+void ans_dma_free(struct ans_core *core, struct ans_dma *dma);
+
+/*
  * Device memory: only aligned 32-bit and 64-bit accesses, through volatile pointers so
  * the compiler cannot merge them into memcpy or memset (findings/0071 conclusion 6).
  */

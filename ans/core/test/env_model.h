@@ -30,7 +30,15 @@ struct ans_env {
     uint32_t halt_at_wait;
     uint32_t halt_at_alloc;
     uint32_t cancel_at_wait; /* call ans_cancel_admin() from inside this wait (0: never) */
+    /*
+     * Call freeze(env) from inside the n-th wait (0: never). It does not return: the test
+     * jumps out, and the core is left half way through its call, as a crash leaves the
+     * other copy of the driver (findings/0093).
+     */
+    uint32_t freeze_at_wait;
+    void (*freeze)(struct ans_env *env);
     uint32_t allocs;
+    uint32_t frees;
 
     /* A broken environment whose ans_env_wait() always returns 0. */
     bool wait_returns_zero;

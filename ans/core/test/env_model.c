@@ -132,6 +132,7 @@ bool ans_env_dma_alloc(struct ans_env *env, size_t size, struct ans_dma *dma)
 void ans_env_dma_free(struct ans_env *env, struct ans_dma *dma)
 {
     env_no_wait_here(env, "ans_env_dma_free()");
+    env->frees++;
     env_lock_given_up(env, false);
     fake_mem_free(env->fake, dma->dva);
     env_lock_given_up(env, false);
@@ -150,6 +151,10 @@ uint32_t ans_env_wait(struct ans_env *env, uint32_t usec)
     if (env->waits > 20000000) {
         printf("    FAIL: a wait loop of the core does not end\n");
         exit(1);
+    }
+    if (env->freeze_at_wait && env->waits == env->freeze_at_wait) {
+        env->freeze_at_wait = 0;
+        env->freeze(env); /* does not return */
     }
     fake_advance(env->fake, usec);
     fake_tick(env->fake);

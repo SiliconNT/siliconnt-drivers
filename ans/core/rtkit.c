@@ -116,7 +116,7 @@ static void rtkit_free_buffer(struct ans_core *core, struct rtkit_buffer *bfr)
     if (!ans_sart_remove(core, dma.dva, dma.size))
         rtkit_log(core, "sart_remove_allowed_region failed (%016llx, 0x%llx)",
                   (unsigned long long)dma.dva, (unsigned long long)dma.size);
-    ans_env_dma_free(core->env, &dma);
+    ans_dma_free(core, &dma);
 }
 
 /* Gives back every buffer the coprocessor was given. */
@@ -169,7 +169,7 @@ static void rtkit_handle_buffer_request(struct ans_core *core, uint8_t ep, uint6
         return;
     }
 
-    if (!ans_env_dma_alloc(core->env, (size_t)sz, &bfr->dma)) {
+    if (!ans_dma_alloc(core, (size_t)sz, &bfr->dma)) {
         rtkit_log(core, "unable to allocate 0x%llx byte buffer", (unsigned long long)sz);
         core->rtkit.phase = RTKIT_FAILED;
         return;
@@ -177,14 +177,14 @@ static void rtkit_handle_buffer_request(struct ans_core *core, uint8_t ep, uint6
     if (bfr->dma.dva & ~MSG_BUFFER_REQUEST_IOVA) {
         rtkit_log(core, "buffer at %016llx is out of the coprocessor's reach",
                   (unsigned long long)bfr->dma.dva);
-        ans_env_dma_free(core->env, &bfr->dma);
+        ans_dma_free(core, &bfr->dma);
         core->rtkit.phase = RTKIT_FAILED;
         return;
     }
     if (!ans_sart_add(core, bfr->dma.dva, sz)) {
         rtkit_log(core, "sart_add_allowed_region failed (%016llx, 0x%llx)",
                   (unsigned long long)bfr->dma.dva, (unsigned long long)sz);
-        ans_env_dma_free(core->env, &bfr->dma);
+        ans_dma_free(core, &bfr->dma);
         core->rtkit.phase = RTKIT_FAILED;
         return;
     }

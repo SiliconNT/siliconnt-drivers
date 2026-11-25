@@ -11,7 +11,7 @@ Class       = SCSIAdapter
 ClassGuid   = {4D36E97B-E325-11CE-BFC1-08002BE10318}
 Provider    = %SiliconNT%
 CatalogFile = ans.cat
-DriverVer   = 11/24/2026,0.4.1.0
+DriverVer   = 11/24/2026,0.5.0.0
 PnpLockdown = 1
 
 [SourceDisksNames]

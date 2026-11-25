@@ -2,10 +2,13 @@
 /*
  * Reads the two properties of the ANS0 node's _DSD from what ACPI returns for it.
  *
- * The firmware writes them (SiliconNT findings/0062 conclusions 1, 2):
+ * The firmware writes them (SiliconNT findings/0062 conclusions 1, 2), among every other
+ * property of the hardware the device tree has ("node/property" keys; findings/0086), which
+ * are integers, strings and packages and not this driver's to know:
  *   _DSD = Package { ToUUID("daffd814-6eba-4d8c-8a91-bc9bbf4aa301"),
  *                    Package { Package (2) { "nvme-secure-bar", 1 },   only on some machines
- *                              Package (2) { "sart-version", 3 } } }   always
+ *                              Package (2) { "sart-version", 3 },      always
+ *                              ... } }
  *
  * The miniport evaluates _DSD with StorPortInvokeAcpiMethod; the output buffer has
  * the layout of ACPI_EVAL_OUTPUT_BUFFER_V1 in the WDK's acpiioct.h, rewritten here so
@@ -24,6 +27,14 @@
 #define ANS_DSD_H
 
 #include "core/ans_env.h"
+
+/*
+ * How large a buffer the miniport tries first, and the largest: a package of this format has
+ * at most 64 KiB (its DataLength is 16 bits), and the properties are one package. The first
+ * only saves asking twice.
+ */
+#define ANS_DSD_FIRST_SIZE (4u * 1024u)
+#define ANS_DSD_MAX_SIZE   (128u * 1024u)
 
 struct ans_dsd {
     bool has_sart_version;
@@ -44,5 +55,12 @@ enum ans_dsd_result {
  * skipped. Never reads past buf + len.
  */
 enum ans_dsd_result ans_dsd_parse(const void *buf, uint32_t len, struct ans_dsd *dsd);
+
+/*
+ * The size to try next when size bytes at buf were too few: what ACPI says it needs (it
+ * fills in the header, of which the Length is that), twice as many when it did not say so.
+ * 0: more than ANS_DSD_MAX_SIZE.
+ */
+uint32_t ans_dsd_next_size(const void *buf, uint32_t size);
 
 #endif

@@ -13,14 +13,14 @@ the SiliconNT repository (`docs/DESIGN.md`).
 
 | Path | What |
 |---|---|
-| `ans/core/` | Everything that talks to the controller (coprocessor, mailbox, SART, NVMe queues, reset), from m1n1 v1.9.9's MIT files (`LICENSE.m1n1`). Plain C with no operating system in it: the same code runs in the m1n1 test guest and the firmware. It sends any NVMe command its caller gives it; what it sends by itself at a start is the caller's choice (`ans_config.steps`): only what everyone needs (the firmware), or also what Windows's own NVMe driver sends (the miniport). `ans_core.h` and `ans_env.h` are its interface. |
+| `ans/core/` | Everything that talks to the controller (coprocessor, mailbox, SART, NVMe queues, reset), from m1n1 v1.9.9's MIT files (`LICENSE.m1n1`). Plain C with no operating system in it: the same code runs in the m1n1 test guest and the firmware. It sends any NVMe command its caller gives it; what it sends by itself at a start is the caller's choice (`ans_config.steps`): only what everyone needs (the firmware), or also what Windows's own NVMe driver sends (the miniport), and whether a start that recovers the controller identifies it again (`ans_config.identify`). `ans_core.h` and `ans_env.h` are its interface. |
 | `ans/core/test/` | The model test: the core against a fake controller on the host. |
 | `ans/miniport.c` | Storport's entry points, and the worker that runs admin commands and recovers the controller. |
 | `ans/env_storport.c` | The core's environment on Windows (registers, memory for the device, waiting, the log). |
 | `ans/scsi.c` | What each namespace's disk answers to SCSI commands, as `stornvme.sys` answers. |
 | `ans/protocol.c` | NVMe requests from Windows: protocol-specific queries, temperature, firmware, `IOCTL_STORAGE_PROTOCOL_COMMAND`. |
 | `ans/resfilter.c` | Keeps only the two interrupts the driver uses in the device's resource requirements. |
-| `ans/dsd.c` | Reads the ACPI node's `_DSD`. |
+| `ans/dsd.c` | Reads the ACPI node's `_DSD`, of whatever size the firmware made it. |
 | `ans/log.c`, `format.c` | The driver's log: a ring in the driver's own memory, readable without a debugger (see below). |
 | `ans/test/` | The host test of `scsi.c`, `protocol.c`, `resfilter.c`, `dsd.c` and `format.c`. |
 

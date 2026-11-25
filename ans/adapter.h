@@ -118,8 +118,6 @@ typedef struct _ANS_ADAPTER {
     /* the worker's buffer for the data of its commands, physically contiguous */
     PUCHAR bounce;
     PHYSICAL_ADDRESS bounce_pa;
-
-    ULONG acpi_out[256];                 /* _DSD as ACPI returns it */
 } ANS_ADAPTER, *PANS_ADAPTER;
 
 #endif

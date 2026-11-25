@@ -134,6 +134,18 @@ static bool is_properties_uuid(const struct arg *a)
     return true;
 }
 
+uint32_t ans_dsd_next_size(const void *buf, uint32_t size)
+{
+    const uint8_t *b = buf;
+    uint32_t need = 0;
+
+    if (b && size >= ACPI_OUTPUT_HEADER && rd32(b) == ACPI_OUTPUT_SIGNATURE)
+        need = rd32(b + 4);
+    if (need <= size)
+        need = size < ANS_DSD_MAX_SIZE ? 2 * size : ANS_DSD_MAX_SIZE + 1;
+    return need <= ANS_DSD_MAX_SIZE ? need : 0;
+}
+
 enum ans_dsd_result ans_dsd_parse(const void *buf, uint32_t len, struct ans_dsd *dsd)
 {
     const uint8_t *b = buf;

@@ -11,7 +11,7 @@ Class       = SCSIAdapter
 ClassGuid   = {4D36E97B-E325-11CE-BFC1-08002BE10318}
 Provider    = %SiliconNT%
 CatalogFile = ans.cat
-DriverVer   = 11/24/2026,0.4.0.0
+DriverVer   = 11/24/2026,0.4.1.0
 PnpLockdown = 1
 
 [SourceDisksNames]
@@ -36,14 +36,23 @@ CopyFiles = Ans_CopyFiles
 ans.sys
 
 [Ans_Install.NT.Services]
-AddService = ans, 0x00000002, Ans_Service ; SPSVCINST_ASSOCSERVICE
+AddService = ans, 0x00000002, Ans_Service, Ans_EventLog ; SPSVCINST_ASSOCSERVICE
 
+; The load order group and the event log as in the in-box stornvme.inf.
 [Ans_Service]
-DisplayName   = %Ans.ServiceDesc%
-ServiceType   = 1               ; SERVICE_KERNEL_DRIVER
-StartType     = 0               ; SERVICE_BOOT_START
-ErrorControl  = 1               ; SERVICE_ERROR_NORMAL
-ServiceBinary = %13%\ans.sys
+DisplayName    = %Ans.ServiceDesc%
+ServiceType    = 1               ; SERVICE_KERNEL_DRIVER
+StartType      = 0               ; SERVICE_BOOT_START
+ErrorControl   = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\ans.sys
+LoadOrderGroup = SCSI Miniport
+
+[Ans_EventLog]
+AddReg = Ans_EventLog_AddReg
+
+[Ans_EventLog_AddReg]
+HKR,, EventMessageFile, 0x00020000, "%%SystemRoot%%\System32\IoLogMsg.dll" ; REG_EXPAND_SZ
+HKR,, TypesSupported,   0x00010001, 7                                      ; REG_DWORD
 
 [Strings]
 SiliconNT          = "SiliconNT"

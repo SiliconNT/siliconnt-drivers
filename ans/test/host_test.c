@@ -3717,10 +3717,21 @@ static void test_proto_feature(void)
     proto_lun(0, b, len, &r);
     CHECK(answered(&r, ANS_SRB_INVALID_REQUEST));
     free(b);
-    /* longer than one command: no limit of its own, as in stornvme (0x140021260) */
+    /*
+     * No limit of its own: stornvme asks for a buffer that long and answers 04h, writing
+     * nothing else, when it gets none (0x140021564); the miniport's is MAX_XFER long.
+     */
+    b = query(5, 0xc1, 0, MAX_XFER, &len);
+    proto_lun(0, b, len, &r);
+    CHECK(command_is(&r, 0x0a, 1, 0xc1, 0, MAX_XFER, 0x68, false));
+    free(b);
     b = query(5, 0xc1, 0, MAX_XFER + 8, &len);
     proto_lun(0, b, len, &r);
-    CHECK(command_is(&r, 0x0a, 1, 0xc1, 0, MAX_XFER + 8, 0x68, false));
+    CHECK(answered(&r, ANS_SRB_ERROR) && get32(b + 0x38) == MAX_XFER + 8 &&
+          get32(b + 0x3c) == FIXED_MARK);
+    set32(b + 0x4c, 0xffffffffu); /* the namespace is looked at first */
+    proto_lun(0, b, len, &r);
+    CHECK(answered(&r, ANS_SRB_INVALID_REQUEST));
     free(b);
     /* not run, or failed */
     b = query(3, 0x0c, 0, 0x100, &len);
@@ -3821,10 +3832,18 @@ static void test_proto_setproto(void)
     proto_lun(2, b, len, &r);
     CHECK(answered(&r, ANS_SRB_INVALID_REQUEST));
     free(b);
-    /* longer than one command: no limit of its own, as in stornvme (0x140023458) */
+    /* longer than the buffer there is: 04h, nothing else written, as in stornvme (0x1400236e4) */
+    b = setproto(5, 0xc2, 0, MAX_XFER, &len);
+    proto_lun(2, b, len, &r);
+    CHECK(command_is(&r, 0x09, 3, 0xc2, 0, MAX_XFER, 0x68, true));
+    free(b);
     b = setproto(5, 0xc2, 0, MAX_XFER + 8, &len);
     proto_lun(2, b, len, &r);
-    CHECK(command_is(&r, 0x09, 3, 0xc2, 0, MAX_XFER + 8, 0x68, true));
+    CHECK(answered(&r, ANS_SRB_ERROR) && get32(b + 0x38) == MAX_XFER + 8 &&
+          get32(b + 0x3c) == FIXED_MARK);
+    set32(b + 0x4c, 1); /* the namespace is looked at first */
+    proto_lun(2, b, len, &r);
+    CHECK(answered(&r, ANS_SRB_INVALID_REQUEST));
     free(b);
     /* shorter than 64h; less than 40h before the data */
     b = ioctl_buf(0x63, "SETPROTO", SET_PROPERTY);
@@ -5415,8 +5434,10 @@ static void test_resfilter(void)
 /* ------------------------------------------------------------------------------- */
 /* _DSD                                                                              */
 
+#define ACPI_BUF (80u * 1024u)
+
 struct acpi_buf {
-    uint8_t b[512];
+    uint8_t b[ACPI_BUF];
     uint32_t n;
 };
 
@@ -5475,7 +5496,151 @@ static void prop(struct acpi_buf *a, const char *key, uint32_t value, uint16_t i
 static const uint8_t uuid[16] = {0x14, 0xd8, 0xff, 0xda, 0xba, 0x6e, 0x8c, 0x4d,
                                  0x8a, 0x91, 0xbc, 0x9b, 0xbf, 0x4a, 0xa3, 0x01};
 
-/* _DSD as the firmware writes it for the M4, as ACPI hands it back. */
+static void prop_str(struct acpi_buf *a, const char *key, const char *s)
+{
+    uint32_t p = begin_package(a);
+
+    arg(a, 1, key, (uint16_t)(strlen(key) + 1));
+    arg(a, 1, s, (uint16_t)(strlen(s) + 1));
+    end_package(a, p);
+}
+
+static void prop_ints(struct acpi_buf *a, const char *key, const uint32_t *v, uint32_t n)
+{
+    uint32_t p = begin_package(a), q;
+
+    arg(a, 1, key, (uint16_t)(strlen(key) + 1));
+    q = begin_package(a);
+    for (uint32_t i = 0; i < n; i++) {
+        uint8_t w[4];
+        put32(w, v[i]);
+        arg(a, 0, w, 4);
+    }
+    end_package(a, q);
+    end_package(a, p);
+}
+
+static void prop_strs(struct acpi_buf *a, const char *key, const char *const *s, uint32_t n)
+{
+    uint32_t p = begin_package(a), q;
+
+    arg(a, 1, key, (uint16_t)(strlen(key) + 1));
+    q = begin_package(a);
+    for (uint32_t i = 0; i < n; i++)
+        arg(a, 1, s[i], (uint16_t)(strlen(s[i]) + 1));
+    end_package(a, q);
+    end_package(a, p);
+}
+
+static void dsd_begin(struct acpi_buf *a, uint32_t *props)
+{
+    memset(a, 0, sizeof(*a));
+    a->n = 12;
+    arg(a, 2, uuid, 16);
+    *props = begin_package(a);
+}
+
+static void dsd_end(struct acpi_buf *a, uint32_t props)
+{
+    end_package(a, props);
+    put32(a->b, 0x426f6541);
+    put32(a->b + 4, a->n);
+    put32(a->b + 8, 2);
+}
+
+/*
+ * The _DSD of SLNT0001 for the M4 MacBook Pro as ACPI hands it back: since plan 0014's group 9
+ * every property of the hardware the device tree has (tree true; the firmware's host test,
+ * AnsNode.asl at 12c49b6, measured 1813 bytes), before only the first four (366 bytes,
+ * findings/0086).
+ */
+static void build_m4_dsd_whole(struct acpi_buf *a, bool tree)
+{
+    static const char *const mem[] = {"ans-9", "ans-0", "sart-ans-0", "ans-pmgr", "ans-1",
+                                      "ans-3", "ans-4", "ans-5", "ans-6", "ans-7", "ans-8",
+                                      "ans-10", "ans-11", "ans-12", "sart-ans-1"};
+    static const char *const irq[] = {"ans-4", "ans-2", "ans-0", "ans-1", "ans-3"};
+    static const char *const ans_compat[] = {"iop,ascwrap-v6"};
+    static const char *const nub_compat[] = {"iop-nub,rtbuddy-v2"};
+    static const char *const sart_compat[] = {"sart,coastguard"};
+    static const uint32_t clocks[] = {0x15f, 0x15e, 0x160};
+    static const uint32_t namespaces[] = {1, 1, 0, 2, 8, 0x300, 3, 0xd, 0x8000};
+    static const uint32_t nand_debug[] = {1, 0};
+    static const uint32_t bfh[] = {
+        0x10001, 0xdeadbeef, 2, 0x68, 0xffffffff, 0x2a0001, 0x8c00, 0x8e087802, 0x368819,
+        0x6b398e7c, 0x9048000d, 0, 0x9054, 0x90500000, 0xf000, 0xf000905c, 0x20000, 0x8900018,
+        0x402000, 0x106108a8, 0x8900400, 0x1402000, 0x106108a8, 0x30400, 0x614d0010,
+        0x6f6f4263, 0x6736316b, 0x4d5f345f, 0x4424c, 0x10004, 0};
+    static const char *const nub_flags[] = {
+        "iop-ans-nub/pre-loaded",         "iop-ans-nub/running",
+        "iop-ans-nub/power-managed",      "iop-ans-nub/shutdown-sleep",
+        "iop-ans-nub/quiesced",           "iop-ans-nub/continuous-time",
+        "iop-ans-nub/no-hibernate-sleep", "iop-ans-nub/cold-boot-after-hibernate",
+        "iop-ans-nub/crashlog-non-fatal"};
+    uint32_t props;
+
+    dsd_begin(a, &props);
+    prop_strs(a, "memory-names", mem, 15);
+    prop_strs(a, "interrupt-names", irq, 5);
+    prop(a, "nvme-secure-bar", 1, 4);
+    prop(a, "sart-version", 3, 4);
+    if (!tree) {
+        dsd_end(a, props);
+        return;
+    }
+    prop_strs(a, "ans/compatible", ans_compat, 1);
+    prop(a, "ans/iop-version", 1, 4);
+    prop_str(a, "ans/iommu-parent", "sart-ans");
+    prop_ints(a, "ans/clock-ids", clocks, 3);
+    prop(a, "ans/ignore-gating", 1, 4);
+    prop(a, "ans/nvme-interrupt-idx", 4, 4);
+    prop(a, "ans/nvme-queue-entries", 64, 4);
+    prop(a, "ans/nvme-linear-sq", 1, 4);
+    prop(a, "ans/nvme-num-sl", 3, 4);
+    prop_ints(a, "ans/namespaces", namespaces, 9);
+    prop_ints(a, "ans/nand-debug", nand_debug, 2);
+    prop_ints(a, "ans/msp-bfh-params", bfh, 31);
+    prop_str(a, "ans/tunable-table-bundle", "pgibdglt");
+    prop_strs(a, "iop-ans-nub/compatible", nub_compat, 1);
+    for (uint32_t i = 0; i < 9; i++)
+        prop(a, nub_flags[i], 1, 4);
+    prop_strs(a, "sart-ans/compatible", sart_compat, 1);
+    prop(a, "sart-ans/sart-power-managed", 1, 4);
+    prop(a, "sart-ans/sart-power-reg-offset", 0x13e8, 4);
+    prop(a, "sart-ans/power-canary-offset", 0, 4);
+    dsd_end(a, props);
+}
+
+/*
+ * Keys this driver does not know, of every kind of value, n of them, the two it knows after
+ * them: tens of KiB, as a node with more of the tree's properties could have.
+ */
+static void build_big_dsd(struct acpi_buf *a, uint32_t n)
+{
+    static const char *const names[] = {"one", "two", "three"};
+    uint32_t words[255];
+    uint32_t props;
+    char key[40];
+
+    for (uint32_t i = 0; i < 255; i++)
+        words[i] = 0x01010101u * i;
+    dsd_begin(a, &props);
+    for (uint32_t i = 0; i < n; i++) {
+        snprintf(key, sizeof(key), "node-%u/property-%u", i / 7, i);
+        switch (i % 5) {
+            case 0: prop(a, key, i, 4); break;
+            case 1: prop(a, key, i, 8); break;
+            case 2: prop_str(a, key, "a string value of some length"); break;
+            case 3: prop_ints(a, key, words, i % 2 ? 255 : 17); break;
+            default: prop_strs(a, key, names, 3); break;
+        }
+    }
+    prop(a, "nvme-secure-bar", 1, 4);
+    prop(a, "sart-version", 4, 4);
+    dsd_end(a, props);
+}
+
+/* The two properties the driver reads, as the firmware first wrote them (findings/0062). */
 static void build_m4_dsd(struct acpi_buf *a, bool secure_bar, uint32_t sart)
 {
     uint32_t props;
@@ -5493,10 +5658,57 @@ static void build_m4_dsd(struct acpi_buf *a, bool secure_bar, uint32_t sart)
     put32(a->b + 8, 2);
 }
 
+/*
+ * Every length short of the whole must fail cleanly, never read past it: each copy is
+ * exactly that long, so AddressSanitizer sees a read beyond it.
+ */
+static void check_dsd_truncated(const struct acpi_buf *a)
+{
+    struct ans_dsd d;
+
+    for (uint32_t n = 8; n < a->n; n++) {
+        uint8_t *copy = malloc(n);
+
+        if (!copy)
+            exit(2);
+        memcpy(copy, a->b, n);
+        put32(copy + 4, n); /* the buffer claims to be this long */
+        CHECK(ans_dsd_parse(copy, n, &d) != ANS_DSD_OK || !d.has_sart_version);
+        free(copy);
+    }
+}
+
+/*
+ * The sizes the miniport tries (eval_dsd()) for a _DSD of need bytes: ACPI says how large in
+ * the header it hands back when told is true (findings/0095 conclusion 11), else not at all.
+ * Returns the last size, 0 when the miniport gives up; *calls how many evaluations it took.
+ */
+static uint32_t dsd_sizes(uint32_t need, bool told, uint32_t *calls)
+{
+    static uint8_t out[ANS_DSD_MAX_SIZE];
+    uint32_t size = ANS_DSD_FIRST_SIZE;
+
+    *calls = 0;
+    while (size) {
+        ++*calls;
+        if (size >= need)
+            return size;
+        memset(out, 0, size);
+        if (told) {
+            put32(out, 0x426f6541);
+            put32(out + 4, need);
+            put32(out + 8, 2);
+        }
+        size = ans_dsd_next_size(out, size);
+    }
+    return 0;
+}
+
 static void test_dsd(void)
 {
-    struct acpi_buf a;
+    static struct acpi_buf a;
     struct ans_dsd d;
+    uint32_t calls;
 
     build_m4_dsd(&a, true, 3);
     CHECK(ans_dsd_parse(a.b, a.n, &d) == ANS_DSD_OK);
@@ -5506,15 +5718,8 @@ static void test_dsd(void)
     CHECK(ans_dsd_parse(a.b, a.n, &d) == ANS_DSD_OK);
     CHECK(d.has_sart_version && d.sart_version == 2 && !d.has_secure_bar);
 
-    /* every length short of the whole must fail cleanly, never read past it */
     build_m4_dsd(&a, true, 3);
-    for (uint32_t n = 0; n < a.n; n++) {
-        uint8_t copy[512];
-        memcpy(copy, a.b, n);
-        put32(copy + 4, n); /* the buffer claims to be this long */
-        if (n >= 8)
-            CHECK(ans_dsd_parse(copy, n, &d) != ANS_DSD_OK || !d.has_sart_version);
-    }
+    check_dsd_truncated(&a);
     /* a Length beyond what was returned */
     CHECK(ans_dsd_parse(a.b, a.n - 1, &d) == ANS_DSD_BAD_BUFFER);
 
@@ -5594,6 +5799,47 @@ static void test_dsd(void)
         put32(a.b + 8, 2);
         CHECK(ans_dsd_parse(a.b, a.n, &d) == ANS_DSD_OK && !d.has_sart_version);
     }
+
+    /* the node with its first four properties: 366 bytes, as the firmware's host test has it */
+    build_m4_dsd_whole(&a, false);
+    CHECK(a.n == 366);
+    CHECK(ans_dsd_parse(a.b, a.n, &d) == ANS_DSD_OK && d.sart_version == 3 && d.secure_bar == 1);
+
+    /* the node since group 9: 1813 bytes, as the firmware's host test has it; one evaluation */
+    build_m4_dsd_whole(&a, true);
+    CHECK(a.n == 1813);
+    CHECK(ans_dsd_parse(a.b, a.n, &d) == ANS_DSD_OK && d.has_sart_version &&
+          d.sart_version == 3 && d.has_secure_bar && d.secure_bar == 1);
+    check_dsd_truncated(&a);
+    CHECK(dsd_sizes(a.n, true, &calls) == ANS_DSD_FIRST_SIZE && calls == 1);
+
+    /* tens of KiB of keys nobody knows, the known ones last: a second evaluation, as large */
+    build_big_dsd(&a, 150);
+    CHECK(a.n > 32u * 1024u && a.n < 64u * 1024u);
+    CHECK(ans_dsd_parse(a.b, a.n, &d) == ANS_DSD_OK && d.sart_version == 4 && d.secure_bar == 1);
+    CHECK(dsd_sizes(a.n, true, &calls) == a.n && calls == 2);
+    build_big_dsd(&a, 14);
+    CHECK(a.n > ANS_DSD_FIRST_SIZE);
+    check_dsd_truncated(&a);
+
+    /* ACPI does not say how much: twice as much each time, up to the limit */
+    CHECK(dsd_sizes(6000, false, &calls) == 8192 && calls == 2);
+    CHECK(dsd_sizes(ANS_DSD_MAX_SIZE, false, &calls) == ANS_DSD_MAX_SIZE && calls == 6);
+    /* more than the limit: given up, with the error eval_dsd() logs */
+    CHECK(dsd_sizes(ANS_DSD_MAX_SIZE + 1, true, &calls) == 0 && calls == 1);
+    CHECK(dsd_sizes(ANS_DSD_MAX_SIZE + 1, false, &calls) == 0 && calls == 6);
+    CHECK(dsd_sizes(0xffffffffu, true, &calls) == 0);
+    /* a header that says it fits after all, or nothing of one: twice as much */
+    memset(a.b, 0, 64);
+    CHECK(ans_dsd_next_size(a.b, 4096) == 8192);
+    put32(a.b, 0x426f6541);
+    put32(a.b + 4, 100);
+    CHECK(ans_dsd_next_size(a.b, 4096) == 8192);
+    put32(a.b + 4, 5000);
+    CHECK(ans_dsd_next_size(a.b, 4096) == 5000);
+    CHECK(ans_dsd_next_size(a.b, 8) == 16); /* too short to hold a header */
+    a.b[0] ^= 1;
+    CHECK(ans_dsd_next_size(a.b, 4096) == 8192);
 }
 
 /* ------------------------------------------------------------------------------- */

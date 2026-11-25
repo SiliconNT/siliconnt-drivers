@@ -45,6 +45,9 @@
 #define BUILD "(no build id)"
 #endif
 
+/* 'Ansd' in a memory dump. */
+#define ANS_POOL_TAG ((ULONG)('A' | ('n' << 8) | ('s' << 16) | ('d' << 24)))
+
 /* _DSD as an ACPI name: the bytes '_', 'D', 'S', 'D'. */
 #define ACPI_METHOD_DSD ((ULONG)('_' | ('D' << 8) | ('S' << 16) | ('D' << 24)))
 /* ACPI_EVAL_INPUT_BUFFER_SIGNATURE_V1 'BieA' (acpiioct.h): the bytes 'A', 'e', 'i', 'B'. */
@@ -523,6 +526,16 @@ static uint32_t timeout_us(PSCSI_REQUEST_BLOCK srb)
     return (s > 1 ? s - 1 : 1) * 1000000u;
 }
 
+/*
+ * Whether the worker may send a command of its own: not once the controller is about to be
+ * brought down, for a recovery or a stop or removal, which nobody could then cancel. Under
+ * the interrupt lock.
+ */
+static bool worker_may_send(PANS_ADAPTER a)
+{
+    return a->disk_present && !a->recover && !a->pnp_stop;
+}
+
 static void copy_bytes(PUCHAR to, const UCHAR *from, ULONG n)
 {
     for (ULONG i = 0; i < n; i++)
@@ -545,7 +558,7 @@ static BOOLEAN sync_submit_worker(PVOID dev, PVOID context)
     ULONG tag;
 
     c->result = ANS_ERR_BUSY;
-    if (!a->disk_present) {
+    if (!worker_may_send(a)) {
         c->result = ANS_ERR_STATE;
         return TRUE;
     }
@@ -677,7 +690,7 @@ static bool run_command(PANS_ADAPTER a, const struct ans_scsi_admin *ad, bool io
     }
 
     ans_env_enter(&a->env);
-    if (!a->disk_present || a->recover) { /* the recovery comes first: nothing is sent */
+    if (!worker_may_send(a)) {
         ans_env_leave(&a->env);
         ans_log_add(ANS_LC_WORKER_FAILED, 1);
         return false;
@@ -698,7 +711,7 @@ static bool run_command(PANS_ADAPTER a, const struct ans_scsi_admin *ad, bool io
 }
 
 /* Brings the controller down the normal way and up again. PASSIVE_LEVEL, the worker. */
-static bool recover_controller(PANS_ADAPTER a, const char *why);
+static bool recover_controller(PANS_ADAPTER a, const char *why, enum ans_identify identify);
 
 /* A SCSI command that needs admin commands (scsi.c). */
 static void work_scsi(PANS_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
@@ -716,7 +729,7 @@ static void work_scsi(PANS_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
                             ok ? &cqe : NULL, a->bounce, r);
     }
     if (r->reset_controller)
-        recover_controller(a, "a new firmware takes effect");
+        recover_controller(a, "a new firmware takes effect", ANS_IDENTIFY_CONTROLLER);
     finish(a, srb, r);
 }
 
@@ -735,7 +748,8 @@ static void work_protocol(PANS_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
         bool ok = run_command(a, &r->cmd, r->io_queue, buf, len, timeout_us(srb), &cqe);
         ans_proto_done(&a->ctrl, ns, nsid, adapter, buf, len, ok ? &cqe : NULL, a->bounce, r);
     }
-    if (r->reset_controller && !recover_controller(a, "a new firmware takes effect"))
+    if (r->reset_controller &&
+        !recover_controller(a, "a new firmware takes effect", ANS_IDENTIFY_CONTROLLER))
         ans_proto_reset_failed(buf, len);
     complete(a, srb, r->srb_status);
 }
@@ -789,8 +803,12 @@ static void mark_failed(PANS_ADAPTER a, USHORT code, PWSTR what)
                                (PUCHAR)critical);
 }
 
-/* Returns whether the controller is up again. */
-static bool recover_controller(PANS_ADAPTER a, const char *why)
+/*
+ * Returns whether the controller is up again. What was identified when the device started
+ * stays, as in stornvme's resets; only a new firmware has the controller identified again
+ * (0x140004cdc).
+ */
+static bool recover_controller(PANS_ADAPTER a, const char *why, enum ans_identify identify)
 {
     PSCSI_REQUEST_BLOCK resets;
     enum ans_state s;
@@ -818,6 +836,7 @@ static bool recover_controller(PANS_ADAPTER a, const char *why)
                 a->powered_down ? "powered down" : "being stopped");
     } else if (ans_can_start(&a->core)) {
         config_write_cache(a);
+        a->config.identify = identify;
         r = ans_start(&a->core, &a->env, &a->config);
         ans_log_set(ANS_LC_START_RESULT, r);
         failed = r != ANS_OK;
@@ -870,7 +889,8 @@ VOID AnsWork(PVOID dev, PVOID context, PVOID worker)
 
         StorPortSynchronizeAccess(a, sync_take_job, &j);
         if (j.recover) {
-            recover_controller(a, "asked for (a reset, a timeout, a controller error)");
+            recover_controller(a, "asked for (a reset, a timeout, a controller error)",
+                               ANS_IDENTIFY_NONE);
             continue;
         }
         if (!j.srb) {
@@ -1671,6 +1691,7 @@ BOOLEAN AnsPassiveInitialize(PVOID dev)
     }
 
     config_write_cache(a);
+    a->config.identify = ANS_IDENTIFY_ALL;
     ans_env_enter(&a->env);
     r = ans_start(&a->core, &a->env, &a->config);
     s = ans_get_state(&a->core);
@@ -1731,13 +1752,15 @@ static bool dump_argument(const char *s)
     return false;
 }
 
-/* Reads _DSD (findings/0062 conclusion 2, findings/0071 conclusion 32). */
-static ULONG read_dsd(PANS_ADAPTER a)
+/*
+ * Evaluates _DSD into memory as large as it needs. Storport answers STOR_STATUS_BUFFER_TOO_
+ * SMALL, with no bytes returned, for both of ACPI's "too small" statuses (RaidSyncAcpiEval
+ * Method 0x14007ccb8, RaidNtStatusToStorStatus 0x14001d288); ACPI then has said in the
+ * header how much it needs. The caller gives the memory back.
+ */
+static ULONG eval_dsd(PANS_ADAPTER a, PVOID *out, PULONG got)
 {
-    struct ans_dsd dsd;
-    ULONG got = 0;
-    ULONG status;
-    enum ans_dsd_result r;
+    ULONG size = ANS_DSD_FIRST_SIZE;
     /*
      * ACPI_EVAL_INPUT_BUFFER_V1. StorPortInvokeAcpiMethod hands the input buffer to ACPI
      * as it is and does not use its MethodName argument (StorPortpInvokeAcpiMethod,
@@ -1747,13 +1770,50 @@ static ULONG read_dsd(PANS_ADAPTER a)
 
     in[0] = ACPI_EVAL_INPUT_SIGNATURE;
     in[1] = ACPI_METHOD_DSD;
-    status = StorPortInvokeAcpiMethod(a, NULL, ACPI_METHOD_DSD, in, sizeof(in), a->acpi_out,
-                                      sizeof(a->acpi_out), &got);
-    if (status != STOR_STATUS_SUCCESS) {
-        ans_log("find: evaluating _DSD failed (0x%x)", status);
-        return SP_RETURN_BAD_CONFIG;
+    for (;;) {
+        PVOID buf = NULL;
+        ULONG returned = 0, next = 0;
+        ULONG status = StorPortAllocatePool(a, size, ANS_POOL_TAG, &buf);
+
+        if (status != STOR_STATUS_SUCCESS || !buf) {
+            ans_log("find: no memory for %u bytes of _DSD (0x%x)", size, status);
+            return SP_RETURN_ERROR;
+        }
+        RtlZeroMemory(buf, size);
+        status = StorPortInvokeAcpiMethod(a, NULL, ACPI_METHOD_DSD, in, sizeof(in), buf, size,
+                                          &returned);
+        if (status == STOR_STATUS_SUCCESS) {
+            *out = buf;
+            *got = returned < size ? returned : size;
+            return SP_RETURN_FOUND;
+        }
+        if (status == STOR_STATUS_BUFFER_TOO_SMALL)
+            next = ans_dsd_next_size(buf, size);
+        StorPortFreePool(a, buf);
+        if (!next) {
+            ans_log("find: evaluating _DSD failed (0x%x, %u bytes given, at most %u)", status,
+                    size, ANS_DSD_MAX_SIZE);
+            return SP_RETURN_BAD_CONFIG;
+        }
+        ans_log("find: _DSD needs more than %u bytes: trying %u", size, next);
+        size = next;
     }
-    r = ans_dsd_parse(a->acpi_out, got < sizeof(a->acpi_out) ? got : sizeof(a->acpi_out), &dsd);
+}
+
+/* Reads _DSD (findings/0062 conclusion 2, findings/0071 conclusion 32). */
+static ULONG read_dsd(PANS_ADAPTER a)
+{
+    struct ans_dsd dsd;
+    PVOID out = NULL;
+    ULONG got = 0;
+    ULONG status;
+    enum ans_dsd_result r;
+
+    status = eval_dsd(a, &out, &got);
+    if (status != SP_RETURN_FOUND)
+        return status;
+    r = ans_dsd_parse(out, got, &dsd);
+    StorPortFreePool(a, out);
     if (r != ANS_DSD_OK) {
         ans_log("find: _DSD (%u bytes) not understood (%d)", got, r);
         return SP_RETURN_BAD_CONFIG;
@@ -1768,7 +1828,8 @@ static ULONG read_dsd(PANS_ADAPTER a)
     }
     a->config.sart_version = (uint32_t)dsd.sart_version;
     a->config.ioq_registers = dsd.has_secure_bar && dsd.secure_bar != 0;
-    ans_log("find: _DSD sart-version %u, nvme-secure-bar %s", a->config.sart_version,
+    ans_log("find: _DSD of %u bytes: sart-version %u, nvme-secure-bar %s", got,
+            a->config.sart_version,
             dsd.has_secure_bar ? (a->config.ioq_registers ? "1" : "0") : "absent");
     return SP_RETURN_FOUND;
 }

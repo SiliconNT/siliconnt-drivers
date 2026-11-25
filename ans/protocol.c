@@ -444,7 +444,6 @@ static void query_feature(const struct ans_scsi_ctrl *ctrl, uint32_t lun_nsid, b
     uint32_t off = rd32(buf + PS_DATAOFFSET);
     uint32_t bytes, nsid;
 
-    (void)ctrl;
     if (req >= 0x800 || (type == DT_FEATURE_EX && fid < 0xc0) || fid == 0x07) {
         answer(reply, ANS_SRB_INVALID_REQUEST);
         return;
@@ -486,8 +485,13 @@ static void query_feature(const struct ans_scsi_ctrl *ctrl, uint32_t lun_nsid, b
     }
     /*
      * No limit of its own on the length: stornvme takes a DMA buffer that long and answers
-     * 04h if it gets none; a command larger than the bounce buffer ends the same way.
+     * 04h, writing nothing else, if it gets none (0x140021564, 0x1400236e4). Here the buffer
+     * is the miniport's: one longer than that is not to be had.
      */
+    if (bytes > ctrl->max_transfer) {
+        answer(reply, ANS_SRB_ERROR);
+        return;
+    }
     command(reply, P_DATA, OP_GET_FEATURES, nsid, req, sub, bytes, PS_BASE + off, false);
     if (type == DT_FEATURE_EX) {
         reply->cmd.cmd.cdw12 = rd32(buf + PS_SUBVALUE2);
@@ -549,7 +553,6 @@ static void set_protocol(const struct ans_scsi_ctrl *ctrl, uint32_t lun_nsid, bo
     uint32_t off, dlen, type, req, fid, bytes, nsid;
     uint64_t end;
 
-    (void)ctrl;
     if (len < 0x64) {
         answer(reply, ANS_SRB_BAD_SRB_BLOCK_LENGTH);
         return;
@@ -606,9 +609,13 @@ static void set_protocol(const struct ans_scsi_ctrl *ctrl, uint32_t lun_nsid, bo
         answer(reply, ANS_SRB_BAD_SRB_BLOCK_LENGTH);
         return;
     }
-    /* as in query_feature(): the "Ex" namespace after the data, no limit of its own (0x23458) */
+    /* as in query_feature(): the "Ex" namespace after the data, then the buffer (0x23458) */
     if (type == DT_FEATURE_EX && !ex_nsid(adapter, rd32(buf + PS_SUBVALUE5), lun_nsid, &nsid)) {
         answer(reply, ANS_SRB_INVALID_REQUEST);
+        return;
+    }
+    if (bytes > ctrl->max_transfer) {
+        answer(reply, ANS_SRB_ERROR);
         return;
     }
     command(reply, P_SETPROTO, OP_SET_FEATURES, nsid, req, rd32(buf + PS_SUBVALUE), bytes,

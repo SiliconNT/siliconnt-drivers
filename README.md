@@ -14,7 +14,6 @@ the SiliconNT repository (`docs/DESIGN.md`).
 | Path | What |
 |---|---|
 | `ans/core/` | Everything that talks to the controller (coprocessor, mailbox, SART, NVMe queues, reset), from m1n1 v1.9.9's MIT files (`LICENSE.m1n1`). Plain C with no operating system in it: the same code runs in the m1n1 test guest and the firmware. It sends any NVMe command its caller gives it; what it sends by itself at a start is the caller's choice (`ans_config.steps`): only what everyone needs (the firmware), or also what Windows's own NVMe driver sends (the miniport, and less of it in the crash dump's copy), and whether a start that recovers the controller identifies it again (`ans_config.identify`). `ans_takeover()` lets the crash dump's copy take over a core the other copy left anywhere. `ans_core.h` and `ans_env.h` are its interface. |
-| `ans/core/test/` | The model test: the core against a fake controller on the host. |
 | `ans/miniport.c` | Storport's entry points, the worker that runs admin commands and recovers the controller, and the crash dump's copy. |
 | `ans/env_storport.c` | The core's environment on Windows (registers, memory for the device, waiting, the log). |
 | `ans/scsi.c` | What each namespace's disk answers to SCSI commands, as `stornvme.sys` answers. |
@@ -90,11 +89,11 @@ reports an untrusted root. That is expected.
 powershell -ExecutionPolicy Bypass -File .\test.ps1
 ```
 
-Runs, with the EWDK's compiler on the host (x64, AddressSanitizer): the model test of the
-core (`out\test\model_test.exe`) and the host test of the miniport's SCSI layer, protocol
-requests, resource filter, `_DSD` parser and formatter (`out\test\host_test.exe`); then builds the core as ARM64 kernel
-code. Each test program prints one line per test and a summary; the script stops at the
-first failure and ends with `Model test and host test passed`.
+Builds and runs the host test of the miniport's SCSI layer, protocol requests, resource
+filter, `_DSD` parser and formatter (`out\test\host_test.exe`) with the EWDK's compiler
+(x64, AddressSanitizer). The test prints one line per test and a summary; the script
+ends with `Host test passed`. The core (`ans/core/`) talks to the hardware and has no
+host test: it is tested on a Mac.
 
 ## The `ans` log
 

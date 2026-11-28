@@ -1688,18 +1688,23 @@ static void filter_resources(PANS_ADAPTER a, PSTOR_FILTER_RESOURCE_REQUIREMENTS 
     struct ans_dsd dsd;
     PVOID out = NULL;
     ULONG got = 0;
-    enum ans_dsd_result r = ANS_DSD_BAD_BUFFER;
+    const uint32_t *keep = NULL;
+    uint32_t nkeep = 0;
 
-    if (eval_dsd(a, &out, &got) == SP_RETURN_FOUND) {
-        r = ans_dsd_parse(out, got, &dsd);
-        StorPortFreePool(a, out);
-    }
-    if (r != ANS_DSD_OK) {
-        ans_log("resources: _DSD not understood (%d): no interrupt kept", r);
-        ans_res_filter(f->IoResourceRequirementsList, NULL, 0, &res);
+    if (eval_dsd(a, &out, &got) != SP_RETURN_FOUND) {
+        ans_log("resources: _DSD could not be evaluated: no interrupt kept");
     } else {
-        ans_res_filter(f->IoResourceRequirementsList, dsd.line, ANS_LINE_COUNT, &res);
+        enum ans_dsd_result r = ans_dsd_parse(out, got, &dsd);
+
+        StorPortFreePool(a, out);
+        if (r != ANS_DSD_OK) {
+            ans_log("resources: _DSD (%u bytes) not understood (%d): no interrupt kept", got, r);
+        } else {
+            keep = dsd.line;
+            nkeep = ANS_LINE_COUNT;
+        }
     }
+    ans_res_filter(f->IoResourceRequirementsList, keep, nkeep, &res);
     ans_log("resources: %u lists, %u interrupts kept, %u left to other drivers", res.lists,
             res.kept, res.removed);
 }

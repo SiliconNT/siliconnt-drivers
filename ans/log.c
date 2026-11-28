@@ -52,6 +52,9 @@ static struct ans_log g_image_log;
 /* The log of the driver, wherever it is now. From the debugger: dx *ans!g_ans_log. */
 struct ans_log *volatile g_ans_log = &g_image_log;
 
+/* The physical address of the log's own memory, while it is there. */
+static PHYSICAL_ADDRESS g_kept_pa;
+
 /*
  * "SiliconNTansLog1" with every byte xor 0x5a. Unscrambled only into the live log, so
  * the plain marker is in memory only where the live log is.
@@ -102,48 +105,66 @@ void ans_log_init(void)
         init_head(&log->t[i].head, i + 1, instance);
 }
 
-void ans_log_keep(void *dev)
+/* Copies one log over another with plain stores (no memcpy: that would be an ntoskrnl import). */
+static void copy_log(struct ans_log *to, const struct ans_log *from)
+{
+    volatile ULONGLONG *t = (volatile ULONGLONG *)to;
+    const volatile ULONGLONG *f = (const volatile ULONGLONG *)from;
+
+    for (SIZE_T i = 0; i < sizeof(struct ans_log) / 8; i++)
+        t[i] = f[i];
+}
+
+/* Only the pages of the live log carry the marker. */
+static void unmark(struct ans_log *log)
+{
+    log->c.head.magic[0] = 0;
+    for (uint32_t i = 0; i < ANS_LOG_TEXT_PAGES; i++)
+        log->t[i].head.magic[0] = 0;
+}
+
+bool ans_log_keep(void *dev)
 {
     PHYSICAL_ADDRESS low, high, boundary, pa;
     PVOID va = NULL;
     ULONG status;
 
     if (g_ans_log != &g_image_log)
-        return;
+        return true;
     low.QuadPart = 0;
     high.QuadPart = -1;
     boundary.QuadPart = 0;
     pa.QuadPart = 0;
     status = StorPortAllocateDmaMemory(dev, sizeof(struct ans_log), low, high, boundary, MmCached,
                                        MM_ANY_NODE_OK, &va, &pa);
-    if (status != STOR_STATUS_SUCCESS || !va || ((ULONG_PTR)va & (ANS_LOG_PAGE - 1))) {
-        ans_log("log: no memory of its own (0x%x); the log stays in the driver image and goes "
-                "with it if the driver is unloaded", status);
-        return;
+    if (status != STOR_STATUS_SUCCESS) {
+        ans_log("log: no memory of its own (0x%x)", status);
+        return false;
     }
-
-    /* copy page by page with plain stores (no memcpy: that would be an ntoskrnl import) */
-    volatile ULONGLONG *to = (volatile ULONGLONG *)va;
-    const volatile ULONGLONG *from = (const volatile ULONGLONG *)&g_image_log;
-    for (SIZE_T i = 0; i < sizeof(struct ans_log) / 8; i++)
-        to[i] = from[i];
+    copy_log(va, &g_image_log);
     g_ans_log = (struct ans_log *)va;
-
-    /* only the kept pages keep the marker */
-    g_image_log.c.head.magic[0] = 0;
-    for (uint32_t i = 0; i < ANS_LOG_TEXT_PAGES; i++)
-        g_image_log.t[i].head.magic[0] = 0;
-
+    g_kept_pa = pa;
+    unmark(&g_image_log);
     ans_log("log: kept at physical %016llx, %u bytes; it outlives the driver",
             (unsigned long long)pa.QuadPart, (unsigned)sizeof(struct ans_log));
+    return true;
+}
+
+void ans_log_release(void *dev)
+{
+    struct ans_log *kept = g_ans_log;
+
+    ans_log("log: back into the driver image, its memory given back");
+    copy_log(&g_image_log, kept);
+    g_ans_log = &g_image_log;
+    unmark(kept);
+    StorPortFreeDmaMemory(dev, kept, sizeof(struct ans_log), MmCached, g_kept_pa);
 }
 
 static ULONGLONG clock_us(void)
 {
     ULONGLONG ticks = (ULONGLONG)_ReadStatusReg(CNTVCT_EL0) - g_clock_start;
 
-    if (g_clock_freq == 0)
-        return 0;
     return ticks / g_clock_freq * 1000000ull + ticks % g_clock_freq * 1000000ull / g_clock_freq;
 }
 
@@ -181,20 +202,15 @@ void ans_log(const char *fmt, ...)
 
 long ans_log_add(enum ans_log_counter c, long n)
 {
-    if ((unsigned)c < ANS_LOG_COUNTERS)
-        return InterlockedExchangeAdd(&g_ans_log->c.counter[c], n) + n;
-    return 0;
+    return InterlockedExchangeAdd(&g_ans_log->c.counter[c], n) + n;
 }
 
 void ans_log_set(enum ans_log_counter c, long v)
 {
-    if ((unsigned)c < ANS_LOG_COUNTERS)
-        InterlockedExchange(&g_ans_log->c.counter[c], v);
+    InterlockedExchange(&g_ans_log->c.counter[c], v);
 }
 
 long ans_log_get(enum ans_log_counter c)
 {
-    if ((unsigned)c < ANS_LOG_COUNTERS)
-        return g_ans_log->c.counter[c];
-    return 0;
+    return g_ans_log->c.counter[c];
 }

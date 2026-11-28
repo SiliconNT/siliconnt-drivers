@@ -2,7 +2,8 @@
 /*
  * Taken from m1n1 v1.9.9 (809541515659) src/sart.h; see LICENSE.m1n1.
  * Changed for SiliconNT: the version comes from the configuration, not the device
- * tree; only entries the core added are ever cleared. See SiliconNT findings/0072.
+ * tree; only entries the core added are ever cleared. What m1n1 does: SiliconNT
+ * findings/0072.
  */
 
 #ifndef ANS_SART_H

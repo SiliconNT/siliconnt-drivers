@@ -599,6 +599,7 @@ static void test_scsi_mode_select(void)
     b[6] = 0x04;
     lun(0, cdb, 6, D_OUT, b, 16, &r);
     CHECK(admin_is(&r, 0x09, 0, 0x06, 1, 0, false));
+    CHECK(g_state.write_cache == ANS_WC_ON); /* set again at the next start */
     lun_done(0, cdb, 6, b, 16, &c, NULL, &r);
     CHECK(good_nolen(&r));
     free(b);
@@ -1062,13 +1063,15 @@ static void test_proto_command(void)
 /* Resource requirements                                                             */
 
 /*
- * The controller's node: four memory ranges and five interrupts in one alternative list;
- * the first two interrupts stay.
+ * The M4's node: fifteen memory ranges and five interrupts in one alternative list;
+ * the interrupts at places 2 and 4 stay.
  */
 static void test_resfilter(void)
 {
-    static const uint8_t have[9] = {3, 3, 3, 3, 2, 2, 2, 2, 2}; /* descriptor types */
-    uint32_t len = ANS_RES_HEADER + ANS_RES_LIST_HEADER + 9 * ANS_RES_DESCRIPTOR;
+    static const uint32_t keep[2] = {4, 2};
+    uint32_t count = 15 + 5;
+    uint32_t len = ANS_RES_HEADER + ANS_RES_LIST_HEADER + count * ANS_RES_DESCRIPTOR;
+    uint32_t left = len - 3 * ANS_RES_DESCRIPTOR;
     uint8_t *b = mem(len, 0), *want = mem(len, 0);
     struct ans_res_result res;
 
@@ -1076,22 +1079,25 @@ static void test_resfilter(void)
     set32(b + 28, 1);
     set16(b + ANS_RES_HEADER, 1);
     set16(b + ANS_RES_HEADER + 2, 1);
-    set32(b + ANS_RES_HEADER + 4, 9);
-    for (uint32_t i = 0; i < 9; i++) {
+    set32(b + ANS_RES_HEADER + 4, count);
+    for (uint32_t i = 0; i < count; i++) {
         uint8_t *e = b + ANS_RES_HEADER + ANS_RES_LIST_HEADER + i * ANS_RES_DESCRIPTOR;
 
         memset(e, (int)(0x10 + i), ANS_RES_DESCRIPTOR);
         e[0] = 0;
-        e[1] = have[i];
+        e[1] = i < 15 ? 3 : ANS_RES_TYPE_INTERRUPT;
     }
-    /* what is left: the list without its last three descriptors */
-    memcpy(want, b, len - 3 * ANS_RES_DESCRIPTOR);
-    set32(want, len - 3 * ANS_RES_DESCRIPTOR);
-    set32(want + ANS_RES_HEADER + 4, 6);
+    /* what is left: the ranges, then the interrupts at places 2 and 4 */
+    memcpy(want, b, ANS_RES_HEADER + ANS_RES_LIST_HEADER + 15 * ANS_RES_DESCRIPTOR);
+    memcpy(want + ANS_RES_HEADER + ANS_RES_LIST_HEADER + 15 * ANS_RES_DESCRIPTOR,
+           b + ANS_RES_HEADER + ANS_RES_LIST_HEADER + 17 * ANS_RES_DESCRIPTOR, ANS_RES_DESCRIPTOR);
+    memcpy(want + ANS_RES_HEADER + ANS_RES_LIST_HEADER + 16 * ANS_RES_DESCRIPTOR,
+           b + ANS_RES_HEADER + ANS_RES_LIST_HEADER + 19 * ANS_RES_DESCRIPTOR, ANS_RES_DESCRIPTOR);
+    set32(want, left);
+    set32(want + ANS_RES_HEADER + 4, count - 3);
 
-    CHECK(ans_res_filter(b, len, ANS_RES_KEEP_INTERRUPTS, &res));
-    CHECK(get32(b) == len - 3 * ANS_RES_DESCRIPTOR &&
-          memcmp(b, want, len - 3 * ANS_RES_DESCRIPTOR) == 0);
+    ans_res_filter(b, keep, 2, &res);
+    CHECK(get32(b) == left && memcmp(b, want, left) == 0);
     CHECK(res.lists == 1 && res.kept == 2 && res.removed == 3);
     free(want);
     free(b);
@@ -1159,19 +1165,20 @@ static void prop_strs(struct acpi_buf *a, const char *key, const char *const *s,
 }
 
 /*
- * The ANS0 node's _DSD as ACPI hands it back: the M4's names of the register ranges and
- * interrupts, nvme-secure-bar (left out on machines without it), sart-version, and a
- * property of the device tree the driver does not know.
+ * The ANS0 node's _DSD as ACPI hands it back for the M4 (firmware p0020 3eafda4): the
+ * names of the ranges and lines in the order of the tree, nvme-secure-bar (left out on
+ * machines without it), sart-version, the line of the controller, and a property of the
+ * device tree the driver does not know.
  */
 static void build_dsd(struct acpi_buf *a, bool secure_bar, uint32_t sart)
 {
     static const uint8_t uuid[16] = {0x14, 0xd8, 0xff, 0xda, 0xba, 0x6e, 0x8c, 0x4d,
                                      0x8a, 0x91, 0xbc, 0x9b, 0xbf, 0x4a, 0xa3, 0x01};
-    static const char *const mem_names[] = {"ans-9", "ans-0", "sart-ans-0", "ans-pmgr",
-                                            "ans-1", "ans-3", "ans-4", "ans-5",
-                                            "ans-6", "ans-7", "ans-8", "ans-10",
-                                            "ans-11", "ans-12", "sart-ans-1"};
-    static const char *const irq_names[] = {"ans-4", "ans-2", "ans-0", "ans-1", "ans-3"};
+    static const char *const mem_names[] = {"ans-0",  "ans-1",      "ans-3",      "ans-4",
+                                            "ans-5",  "ans-6",      "ans-7",      "ans-8",
+                                            "ans-nvme", "ans-10",   "ans-11",     "ans-12",
+                                            "sart-ans-0", "sart-ans-1", "ans-pmgr"};
+    static const char *const irq_names[] = {"ans-0", "ans-1", "ans-2", "ans-3", "ans-4"};
     uint32_t props;
 
     memset(a, 0, sizeof(*a));
@@ -1183,6 +1190,7 @@ static void build_dsd(struct acpi_buf *a, bool secure_bar, uint32_t sart)
     if (secure_bar)
         prop(a, "nvme-secure-bar", 1);
     prop(a, "sart-version", sart);
+    prop(a, "ans/nvme-interrupt-idx", 4);
     prop(a, "ans/nvme-queue-entries", 64);
     end_package(a, props);
     set32(a->b, 0x426f6541);
@@ -1197,18 +1205,21 @@ static void test_dsd(void)
 
     build_dsd(&a, true, 3);
     CHECK(ans_dsd_parse(a.b, a.n, &d) == ANS_DSD_OK);
-    CHECK(d.has_sart_version && d.sart_version == 3 && d.has_secure_bar && d.secure_bar == 1);
+    CHECK(d.sart_version == 3 && d.secure_bar);
+    CHECK(d.range[ANS_RGN_NVME] == 8 && d.range[ANS_RGN_ASC] == 0 &&
+          d.range[ANS_RGN_SART] == 12 && d.range[ANS_RGN_PMGR] == 14);
+    CHECK(d.line[ANS_LINE_NVME] == 4 && d.line[ANS_LINE_MBOX] == 2);
 
     build_dsd(&a, false, 2);
     CHECK(ans_dsd_parse(a.b, a.n, &d) == ANS_DSD_OK);
-    CHECK(d.has_sart_version && d.sart_version == 2 && !d.has_secure_bar);
+    CHECK(d.sart_version == 2 && !d.secure_bar);
 
     /* too small a buffer: ACPI says in the header how much it needs */
     memset(a.b, 0, 12);
     set32(a.b, 0x426f6541);
     set32(a.b + 4, 5000);
     set32(a.b + 8, 2);
-    CHECK(ans_dsd_next_size(a.b, ANS_DSD_FIRST_SIZE) == 5000);
+    CHECK(ans_dsd_next_size(a.b) == 5000);
 }
 
 /* ------------------------------------------------------------------------------- */

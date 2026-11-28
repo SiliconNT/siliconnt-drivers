@@ -3,7 +3,7 @@
  * Taken from m1n1 v1.9.9 (809541515659) src/sart.c; see LICENSE.m1n1.
  * Changed for SiliconNT: the version comes from the configuration, not the device
  * tree; registers through the environment; only entries the core added are ever
- * cleared. See SiliconNT findings/0072.
+ * cleared. What m1n1 does: SiliconNT findings/0072.
  */
 
 #include "ans_internal.h"
@@ -176,8 +176,7 @@ static bool sart_set_entry(struct ans_core *core, int index, uint8_t flags, uint
 
 /*
  * Notes which entries are in use already (iBoot's); the core never writes those.
- * The version is the "sart-version" the firmware put into the ACPI node
- * (findings/0071 conclusion 32).
+ * The version is the "sart-version" of the device tree (findings/0138).
  */
 int ans_sart_init(struct ans_core *core, uint32_t version)
 {

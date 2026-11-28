@@ -5,12 +5,11 @@
  * physical memory taken after the guest is stopped (SiliconNT findings/0073), or with
  * the debugger (dx *ans!g_ans_log).
  *
- * Where it lives: first in a static buffer in the driver image; from the first
- * HwFindAdapter on in memory of its own (StorPortAllocateDmaMemory), copied over,
- * which is never given back. When the device does not start, Windows unloads the
- * driver and its image's pages go back to the system and get overwritten: the log
+ * Where it lives: first in a static buffer in the driver image; from HwFindAdapter on in
+ * memory of its own (StorPortAllocateDmaMemory), copied over, until the device is stopped
+ * or removed, when it is copied back. When the device does not start, Windows unloads
+ * the driver and its image's pages go back to the system and get overwritten: the log
  * must outlive the driver, because a start that fails is what it is most needed for.
- * Should that allocation fail, the log stays in the image.
  *
  * The pages of the image lie anywhere in physical memory, so the log is made of whole
  * 4 KiB pages, each aligned to 4 KiB (each one is one physical page) and each starting
@@ -60,10 +59,9 @@
 #define ANS_LOG_TEXT_PAGES 64u /* about 253 KiB of text */
 
 /*
- * The counters. Only ever added to; never reset. Interrupt counts: "mbox" calls took
- * at least one message out of the mailbox FIFO, "cq" calls took at least one
- * completion off a queue, "none" calls found neither (the handler cannot tell which
- * line fired: both go to the same routine, findings/0071 conclusion 2).
+ * The counters. Only ever added to; never reset. Interrupt counts: "mbox" calls found
+ * messages of the coprocessor, "cq" calls completions on a queue, "none" calls neither
+ * (the handler cannot tell which line fired: both go to the same routine, findings/0071).
  */
 enum ans_log_counter {
     ANS_LC_PHASE = 0,        /* enum ans_phase of the adapter (latest) */
@@ -77,20 +75,17 @@ enum ans_log_counter {
                                 before the start began (passive initialization) */
     ANS_LC_EARLY_MBOX,
     ANS_LC_EARLY_NONE,
-    ANS_LC_MBOX_MSGS,        /* messages taken out of the mailbox FIFO, all in all */
-    ANS_LC_COMPLETIONS,      /* completions taken off the queues, all in all */
     ANS_LC_DPC_CALLS,
     ANS_LC_READS_SENT,       /* reads handed to the controller */
     ANS_LC_READS_OK,
     ANS_LC_READS_FAILED,     /* completed by the controller with an error status */
     ANS_LC_READS_REFUSED,    /* not sent: the core refused, or the controller is not up */
-    ANS_LC_READS_ABORTED,    /* commands of the I/O queue (reads, writes, flushes,
+    ANS_LC_IO_ABORTED,       /* commands of the I/O queue (reads, writes, flushes,
                                 deallocations) sent, then completed by the miniport when it
-                                stopped the controller (halt, recovery, crash) */
+                                brought the controller down (recovery, stop, crash) */
     ANS_LC_BYTES_READ_LO,    /* bytes read successfully, low and high halves */
     ANS_LC_BYTES_READ_HI,
-    ANS_LC_WRITES_REFUSED,   /* writes not sent: the core refused, or the controller is not
-                                up (version 1 counted writes refused for being writes) */
+    ANS_LC_WRITES_REFUSED,   /* writes not sent: the core refused, or the controller is not up */
     ANS_LC_PASSTHROUGH_REFUSED, /* SRB_FUNCTION_IO_CONTROL and _PROTOCOL_COMMAND answered
                                    with an error before any NVMe command */
     ANS_LC_STATS_MSGS_IGNORED,  /* ans_get_stats(), copied after each interrupt, DPC,
@@ -104,7 +99,6 @@ enum ans_log_counter {
     ANS_LC_BLOCK_SIZE,
     ANS_LC_MDTS_BYTES,
     ANS_LC_LINES,            /* lines written */
-    /* added for writing (SiliconNT plan 0014); the layout of the page stays version 1 */
     ANS_LC_WRITES_SENT,
     ANS_LC_WRITES_OK,
     ANS_LC_WRITES_FAILED,
@@ -120,6 +114,7 @@ enum ans_log_counter {
     ANS_LC_RECOVERIES_FAILED,/* of them, those after which it did not come up */
     ANS_LC_BUSY,             /* requests answered SRB_STATUS_BUSY */
     ANS_LC_NAMESPACES,       /* namespaces reported as LUNs (latest) */
+    ANS_LC_IO_REFUSED_OTHER, /* flushes and deallocations not sent, as READS_REFUSED */
     ANS_LOG_COUNTERS
 };
 
@@ -130,9 +125,14 @@ enum ans_phase {
     ANS_PHASE_STARTING,       /* passive initialization: ans_start() */
     ANS_PHASE_UP,             /* the disk is there */
     ANS_PHASE_START_FAILED,   /* ans_start() failed: the device did not start */
-    ANS_PHASE_STOPPED,        /* stopped for shutdown, removal, or halted */
+    ANS_PHASE_STOPPED,        /* the controller is down: it could not be recovered, or the
+                                 device was stopped or removed */
     ANS_PHASE_REFUSED,        /* HwFindAdapter refused (dump mode, bad resources ...) */
-    ANS_PHASE_RECOVERING      /* brought down and up again after a reset or an error */
+    ANS_PHASE_RECOVERING,     /* brought down and up again after a reset or an error:
+                                 requests are answered BUSY meanwhile */
+    ANS_PHASE_POWERED_DOWN,   /* D3: the controller is down and stays down */
+    ANS_PHASE_PNP_STOPPING    /* a stop or removal came: ScsiStopAdapter brings the
+                                 controller down */
 };
 
 /* DriverEntry: writes the page headers; timestamps count from now. */
@@ -140,9 +140,16 @@ void ans_log_init(void);
 
 /*
  * HwFindAdapter (PASSIVE_LEVEL, nothing else logging yet): moves the log into memory
- * that outlives the driver. dev is the device extension. Only the first call does it.
+ * that outlives the driver. dev is the device extension. Returns false when there is no
+ * such memory. Once moved, a later call does nothing.
  */
-void ans_log_keep(void *dev);
+bool ans_log_keep(void *dev);
+
+/*
+ * ScsiStopAdapter of a stop or removal (PASSIVE_LEVEL, nothing else logging): moves the
+ * log back into the driver image and gives its memory back.
+ */
+void ans_log_release(void *dev);
 
 /* One line; the text without the newline. Any IRQL. */
 void ans_log(const char *fmt, ...);

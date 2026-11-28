@@ -3,7 +3,7 @@
  * Taken from m1n1 v1.9.9 (809541515659) src/rtkit.h; see LICENSE.m1n1.
  * Changed for SiliconNT: SART only (no DART, no SRAM), and boot and shutdown are
  * steps of a state machine driven by the messages, so the core can take the messages
- * from an interrupt handler. See SiliconNT findings/0072.
+ * from an interrupt handler. What m1n1 does: SiliconNT findings/0072.
  */
 
 #ifndef ANS_RTKIT_H
@@ -54,6 +54,6 @@ void ans_rtkit_init(struct ans_core *core);
 bool ans_rtkit_boot(struct ans_core *core);
 bool ans_rtkit_sleep(struct ans_core *core);
 void ans_rtkit_service(struct ans_core *core, bool can_alloc);
-void ans_rtkit_free(struct ans_core *core);
+bool ans_rtkit_free(struct ans_core *core);
 
 #endif

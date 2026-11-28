@@ -3,23 +3,23 @@
 Windows drivers for Apple silicon Macs, part of SiliconNT: booting unmodified ARM64
 Windows on those machines. Windows finds and installs these drivers the normal way,
 from their INF files. The firmware describes the Apple devices in ACPI; the design is in
-the SiliconNT repository (`docs/DESIGN.md`).
+the SiliconNT repository (`docs/design/`).
 
-| Directory | Device | State |
+| Directory | Device | Driver |
 |---|---|---|
-| `ans/` | Internal disk controller, `ACPI\SLNT0001` | Storport miniport: starts the controller's coprocessor, shows every namespace to Windows as a disk, reads, writes, flushes and deallocates, answers SCSI and NVMe pass-through requests as Windows's own NVMe driver does, and brings the controller down and up again after a command times out. Writes a crash dump: the crash dump's copy of the driver brings the controller down and up again by polling and writes through it. Not yet run on a Mac. No hibernation. |
+| `ans/` | Internal disk controller, `ACPI\SLNT0001` | Storport miniport. It starts the controller's coprocessor, shows every namespace to Windows as a disk, reads, writes, flushes and deallocates, and answers SCSI and NVMe pass-through requests as Windows's own NVMe driver does. After a command times out, it brings the controller down and up again. For a crash dump, a second copy of the driver brings the controller down and up again by polling and writes through it. Hibernation is not supported. |
 
 `ans/` in more detail:
 
 | Path | What |
 |---|---|
-| `ans/core/` | Everything that talks to the controller (coprocessor, mailbox, SART, NVMe queues, reset), from m1n1 v1.9.9's MIT files (`LICENSE.m1n1`). Plain C with no operating system in it: the same code runs in the m1n1 test guest and the firmware. It sends any NVMe command its caller gives it; what it sends by itself at a start is the caller's choice (`ans_config.steps`): only what everyone needs (the firmware), or also what Windows's own NVMe driver sends (the miniport, and less of it in the crash dump's copy), and whether a start that recovers the controller identifies it again (`ans_config.identify`). `ans_takeover()` lets the crash dump's copy take over a core the other copy left anywhere. `ans_core.h` and `ans_env.h` are its interface. |
-| `ans/miniport.c` | Storport's entry points, the worker that runs admin commands and recovers the controller, and the crash dump's copy. |
+| `ans/core/` | Everything that talks to the controller (coprocessor, mailbox, SART, NVMe queues, reset), rewritten from m1n1 v1.9.9's MIT files (`LICENSE.m1n1`). Plain C with no operating system in it: the same code runs in this driver and in the firmware. It sends any NVMe command its caller gives it. At a start it sends only what every owner needs; the caller adds its own admin commands before the I/O queues are made (`ans_config.before_queues`) and says what the start identifies again (`ans_config.identify`). `ans_takeover()` lets the crash dump's copy take over a core the other copy left anywhere. `ans_core.h` and `ans_env.h` are its interface. |
+| `ans/miniport.c` | Storport's entry points, the commands Windows's own NVMe driver sends at every start, the worker that runs admin commands and recovers the controller, and the crash dump's copy. |
 | `ans/env_storport.c` | The core's environment on Windows (registers, memory for the device, waiting, the log). |
 | `ans/scsi.c` | What each namespace's disk answers to SCSI commands, as `stornvme.sys` answers. |
 | `ans/protocol.c` | NVMe requests from Windows: protocol-specific queries, temperature, firmware, `IOCTL_STORAGE_PROTOCOL_COMMAND`. |
 | `ans/resfilter.c` | Keeps only the two interrupts the driver uses in the device's resource requirements. |
-| `ans/dsd.c` | Reads the ACPI node's `_DSD`, of whatever size the firmware made it. |
+| `ans/dsd.c` | Reads the ACPI node's `_DSD`: where the register ranges and interrupts the driver uses are, by their names, and `sart-version` and `nvme-secure-bar`. |
 | `ans/log.c`, `format.c` | The driver's log: a ring in the driver's own memory, readable without a debugger (see below). |
 | `ans/test/` | The host test of `scsi.c`, `protocol.c`, `resfilter.c`, `dsd.c` and `format.c`. |
 
@@ -35,6 +35,9 @@ boot configuration; the SiliconNT boot disk does that.
   by default in your `Downloads` folder (`-IsoPath` to point elsewhere). The scripts check
   it, mount it, use its compiler and tools, and unmount it again. Nothing else is
   installed or used for building.
+- Only to check the code without building it, with clangd or the SiliconNT repository's
+  `tools/c_check.py`: the WDK 10.0.26100.0, installed in its default folder.
+  `compile_flags.txt` points at that WDK's kernel-mode headers.
 
 ## Once per machine: a test certificate
 
@@ -97,10 +100,10 @@ host test: it is tested on a Mac.
 
 ## The `ans` log
 
-`ans.sys` keeps its log in memory of its own, which it never gives back, so the log is
-still there after Windows unloads a driver whose device did not start: 4 KiB pages that
-each start with the 16 bytes `SiliconNTansLog1`, one page of counters and a ring of text
-lines. The layout is at the top of `ans/log.h`. It is there to be read without a debugger,
+`ans.sys` keeps its log in memory of its own until the device is stopped or removed, so
+the log is still there after Windows unloads a driver whose device did not start. The log
+is 4 KiB pages that each start with the 16 bytes `SiliconNTansLog1`: one page of counters
+and a ring of text lines. The layout is at the top of `ans/log.h`. It is there to be read without a debugger,
 from a copy of the machine's physical memory taken after the guest is stopped; with a
 debugger it is `dx *ans!g_ans_log`, and each line also goes to the debugger. The log never
 holds the disk's serial number or anything read from the disk.

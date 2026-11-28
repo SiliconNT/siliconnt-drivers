@@ -2,7 +2,7 @@
 /*
  * The SCSI layer; see scsi.h. What each command answers, and where stornvme.sys does the
  * same (function and address in stornvme.sys 10.0.26100.9457), is in SiliconNT
- * findings/0092; the tables there are the list. Byte layouts: SPC-4, SBC-3.
+ * findings/0092. Byte layouts: SPC-4, SBC-3.
  */
 
 #include "scsi.h"
@@ -275,13 +275,13 @@ static bool vwc(const struct ans_scsi_ctrl *ctrl)
 /* stornvme 0x140008978: ONCS bit 2, or a limit from identify CNS 06h (DMRL) */
 static bool deallocate_supported(const struct ans_scsi_ctrl *ctrl)
 {
-    return (ctrl->info->oncs & 4) != 0 || ctrl->info->dmrl != 0;
+    return (ctrl->info->oncs & 4) != 0 || ctrl->dmrl != 0;
 }
 
 /* The most ranges of one dataset management command: DMRL, else the 256 of NVMe. */
 static uint32_t most_ranges(const struct ans_scsi_ctrl *ctrl)
 {
-    return ctrl->info->dmrl ? ctrl->info->dmrl : ANS_MAX_RANGES;
+    return ctrl->dmrl ? ctrl->dmrl : ANS_MAX_RANGES;
 }
 
 /* Whether the namespace can be read and written (stornvme NVMeIsLunValid 0x8c58). */
@@ -596,7 +596,7 @@ static void inquiry(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *ns, u
                 }
                 put_be32(b0 + 8, max_xfer(ctrl) / bs);
                 if (deallocate_supported(ctrl)) {
-                    uint64_t lbas = ctrl->info->dmsl ? ctrl->info->dmsl : (64ull << 30) / bs;
+                    uint64_t lbas = ctrl->dmsl ? ctrl->dmsl : (64ull << 30) / bs;
                     put_be32(b0 + 20, lbas > 0xffffffffull ? 0xffffffffu : (uint32_t)lbas);
                     put_be32(b0 + 24, most_ranges(ctrl));
                     if (ns->nsfeat & 0x10) {
@@ -706,7 +706,7 @@ static void report_luns(const struct ans_scsi_ctrl *ctrl, uint8_t *buf, uint32_t
         uint8_t lun = ctrl->luns[i];
         uint8_t *e = buf + 8 + 8 * (uint32_t)lun;
 
-        if (ctrl->state && (ctrl->state->hidden[lun / 8] >> (lun % 8) & 1))
+        if (ctrl->state->hidden[lun / 8] >> (lun % 8) & 1)
             continue; /* not active (0x1e460); it still answers everything else */
         zero(e, 8);
         e[1] = lun; /* peripheral: 00 LL */
@@ -786,13 +786,10 @@ static void mode_select(const struct ans_scsi_ctrl *ctrl, const uint8_t *cdb, ui
      * Kept when the command is built, whatever comes of it, as stornvme (0x22884): set
      * again at each later start when the controller cannot save it.
      */
-    if (ctrl->state) {
-        ctrl->state->wce_set = true;
-        ctrl->state->wce_on = ((buf[at + 2] >> 2) & 1) != 0;
-    }
+    ctrl->state->write_cache = ((buf[at + 2] >> 2) & 1) ? ANS_WC_ON : ANS_WC_OFF;
     /* SV as stornvme sets it: when the controller said the feature can be saved */
     admin(reply, STEP_MODE_SELECT, NVME_ADMIN_SET_FEATURES, 0,
-          FEAT_VWC | (ctrl->info->wc_saveable ? FEAT_SAVE : 0), (buf[at + 2] >> 2) & 1, 0);
+          FEAT_VWC | (ctrl->wc_saveable ? FEAT_SAVE : 0), (buf[at + 2] >> 2) & 1, 0);
 }
 
 /* ------------------------------------------------------------------------------- */
@@ -865,7 +862,7 @@ static void write_buffer(const struct ans_scsi_ctrl *ctrl, const uint8_t *cdb, u
         /*
          * length 0 is sent as stornvme sends it: NUMD FFFFFFFFh. The length is not held
          * against the request's (stornvme 0x140020558): the controller takes what the request
-         * has, then whatever the bounce buffer holds (user's decisions, findings/0092).
+         * has, then whatever the bounce buffer holds (findings/0092).
          */
         (void)buf_len;
         if ((offset & 3) || (length & 3)) {
@@ -994,7 +991,7 @@ static void start_stop(const struct ans_scsi_ctrl *ctrl, const uint8_t *cdb,
         return;
     }
     if (cdb[4] & 1) {
-        if (!st || st->unit_started) {
+        if (st->unit_started) {
             good(reply);
             return;
         }
@@ -1003,7 +1000,7 @@ static void start_stop(const struct ans_scsi_ctrl *ctrl, const uint8_t *cdb,
         admin(reply, STEP_UNIT_POWER, NVME_ADMIN_SET_FEATURES, 0, FEAT_POWER, 0, 0);
         return;
     }
-    if (!st || ++st->unit_stops < ctrl->nluns) {
+    if (++st->unit_stops < ctrl->nluns) {
         good(reply);
         return;
     }
@@ -1109,7 +1106,7 @@ static void read_buffer16(const struct ans_scsi_ctrl *ctrl, const uint8_t *cdb,
 
 /*
  * stornvme's checks (0x97a0), no others: the CDB's length, its TRANSFER LENGTH and whether
- * the SRB's direction is the opcode's are not looked at (user's decision, findings/0092).
+ * the SRB's direction is the opcode's are not looked at (findings/0092).
  */
 static void read_write(const struct ans_ns *ns, const uint8_t *cdb, uint32_t cdb_len,
                        uint32_t srb_flags, uint32_t buf_len, struct ans_scsi_reply *reply)
@@ -1129,7 +1126,7 @@ static void read_write(const struct ans_ns *ns, const uint8_t *cdb, uint32_t cdb
     reply->fua = (cdb[1] & 0x08) != 0;
     /*
      * Blocks past the namespace's end are sent too, and the controller answers (80h, which
-     * ans_scsi_nvme_error() makes 5/21h), as stornvme does (user's decision, findings/0092).
+     * ans_scsi_nvme_error() makes 5/21h), as stornvme does (findings/0092).
      */
     if (!ns_valid(ns)) {
         ans_scsi_fail(reply, ANS_SRB_ERROR, ANS_SENSE_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE, 0);
@@ -1159,10 +1156,10 @@ static void unmap(const struct ans_scsi_ctrl *ctrl, const uint8_t *cdb, const ui
     }
     n = be16(buf + 2) >> 4;
     /*
-     * stornvme reads the descriptors without looking where the parameters end
-     * (0x14000b270); so does this (user's decision, findings/0092).
+     * The descriptors inside the parameters; stornvme reads them without looking where
+     * the parameters end (0x14000b270), and answers more than it takes so.
      */
-    if (n > most_ranges(ctrl) || n > max_ranges) {
+    if (n > most_ranges(ctrl) || n > max_ranges || 8 + 16 * n > buf_len) {
         refuse(reply, ANS_SRB_BAD_SRB_BLOCK_LENGTH, ASC_INVALID_FIELD_CDB);
         return;
     }

@@ -2,8 +2,8 @@
 /*
  * The SCSI layer of the miniport: what each namespace's disk answers to the SCSI
  * commands Storport, classpnp, disk.sys and applications send. It answers as Windows's
- * own NVMe driver, stornvme.sys, does for the same controller (SiliconNT findings/0090
- * conclusion 5, findings/0092): the same commands, the same NVMe commands behind them,
+ * own NVMe driver, stornvme.sys, does for the same controller (SiliconNT findings/0092,
+ * findings/0071): the same commands, the same NVMe commands behind them,
  * the same data and the same errors. No command is refused because of what it does.
  *
  * Pure C, no Storport and no hardware: the miniport hands over the CDB and the mapped
@@ -66,12 +66,22 @@ static __inline bool ans_nvme_ok(int status)
 }
 
 /*
+ * The volatile write cache setting a MODE SELECT made. A controller that cannot save it
+ * (ans_scsi_ctrl.wc_saveable) loses it at the next start, so the miniport sets it again
+ * then, as stornvme does (findings/0092).
+ */
+enum ans_write_cache {
+    ANS_WC_LEAVE = 0, /* none made: the controller's default stays */
+    ANS_WC_OFF,
+    ANS_WC_ON,
+};
+
+/*
  * What the SCSI layer keeps between commands, as stornvme keeps it in its device extension.
  * The miniport owns it; everything in here changes under the interrupt lock.
  */
 struct ans_scsi_state {
-    bool wce_set;    /* a MODE SELECT made the write cache setting ... */
-    bool wce_on;     /* ... to this: set again when the controller cannot keep it */
+    enum ans_write_cache write_cache;
     bool unit_started;   /* START STOP UNIT: the unit is started (set at each start) */
     uint32_t unit_stops; /* STOP UNITs since the last START; the last LUN's stops the unit */
     uint8_t hidden[32];  /* a bit for each LUN REPORT LUNS leaves out: its unit was removed */
@@ -81,7 +91,12 @@ struct ans_scsi_state {
 struct ans_scsi_ctrl {
     const struct ans_info *info; /* as ans_start() found it */
     uint32_t max_transfer;       /* the largest command the miniport sends, bytes */
-    uint16_t temp_threshold;     /* over-temperature threshold, kelvin; 0xffff not known yet */
+    /* what the commands stornvme sends at every start found (findings/0092): */
+    uint16_t temp_threshold;     /* over-temperature threshold, kelvin; 0xffff not known */
+    bool wc_saveable;            /* the volatile write cache setting can be saved */
+    uint8_t dmrl;                /* identify CNS 06h: most ranges of one dataset management
+                                    command; 0: none said */
+    uint64_t dmsl;               /* most blocks of one; 0: none said */
     uint32_t nluns;              /* LUNs that have a namespace, ascending */
     const uint8_t *luns;
     struct ans_scsi_state *state;
@@ -151,7 +166,7 @@ void ans_scsi_admin_done(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *
 /*
  * An NVMe command of a SCSI command failed with status (the NVMe status field: bits 0-7
  * code, 8-10 type): the SRB status, SCSI status and sense stornvme answers with
- * (NVMeMapError, the table in findings/0092).
+ * (NVMeMapError; findings/0092).
  */
 void ans_scsi_nvme_error(int status, struct ans_scsi_reply *reply);
 

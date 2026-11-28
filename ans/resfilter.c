@@ -23,43 +23,23 @@ static void move_down(uint8_t *to, const uint8_t *from, const uint8_t *end)
         *to++ = *from++;
 }
 
-/* Whether the whole list, as it says it is, lies inside [b, b + size). */
-static bool list_fits(const uint8_t *b, uint32_t size)
+static bool kept(uint32_t place, const uint32_t *keep, uint32_t nkeep)
 {
-    uint32_t off = ANS_RES_HEADER;
-    uint32_t lists;
-
-    if (size < ANS_RES_HEADER)
-        return false;
-    lists = rd32(b + 28);
-    for (uint32_t l = 0; l < lists; l++) {
-        uint32_t count;
-
-        if (size - off < ANS_RES_LIST_HEADER)
-            return false;
-        count = rd32(b + off + 4);
-        off += ANS_RES_LIST_HEADER;
-        if (count > (size - off) / ANS_RES_DESCRIPTOR)
-            return false;
-        off += count * ANS_RES_DESCRIPTOR;
-    }
-    return true;
+    for (uint32_t i = 0; i < nkeep; i++)
+        if (keep[i] == place)
+            return true;
+    return false;
 }
 
-bool ans_res_filter(void *buf, uint32_t len, uint32_t keep, struct ans_res_result *result)
+void ans_res_filter(void *buf, const uint32_t *keep, uint32_t nkeep,
+                    struct ans_res_result *result)
 {
     uint8_t *b = buf;
-    uint32_t size, lists, off;
+    uint32_t size = rd32(b);
+    uint32_t lists = rd32(b + 28);
+    uint32_t off = ANS_RES_HEADER;
 
     result->lists = result->kept = result->removed = 0;
-    if (!b || len < ANS_RES_HEADER)
-        return false;
-    size = rd32(b);
-    if (size > len || !list_fits(b, size))
-        return false;
-
-    lists = rd32(b + 28);
-    off = ANS_RES_HEADER;
     for (uint32_t l = 0; l < lists; l++) {
         uint8_t *list = b + off;
         uint32_t count = rd32(list + 4);
@@ -71,18 +51,16 @@ bool ans_res_filter(void *buf, uint32_t len, uint32_t keep, struct ans_res_resul
             uint8_t *d = list + ANS_RES_LIST_HEADER + i * ANS_RES_DESCRIPTOR;
             bool interrupt = d[1] == ANS_RES_TYPE_INTERRUPT;
             bool alternative = (d[0] & ANS_RES_ALTERNATIVE) != 0;
-            bool drop;
 
             if (interrupt && !alternative) {
+                dropping = !kept(seen, keep, nkeep);
                 seen++;
-                dropping = seen > keep;
                 if (!dropping)
                     result->kept++;
-            } else if (!(interrupt && alternative)) {
+            } else if (!interrupt) {
                 dropping = false;
             }
-            drop = interrupt && dropping;
-            if (!drop) {
+            if (!(interrupt && dropping)) {
                 i++;
                 continue;
             }
@@ -97,5 +75,4 @@ bool ans_res_filter(void *buf, uint32_t len, uint32_t keep, struct ans_res_resul
         result->lists++;
     }
     wr32(b, size);
-    return true;
 }

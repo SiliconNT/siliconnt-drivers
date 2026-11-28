@@ -18,39 +18,46 @@
 #error "the Storport event functions this driver waits with need NTDDI_WIN10_VB or later"
 #endif
 
-/* Commands in flight at once: the core's tags 0..61 (findings/0090 conclusion 3). */
+/* Commands in flight at once: the core's tags 0..61. */
 #define ANS_IO_DEPTH ANS_MAX_IO_DEPTH
 /* 63 pages: any buffer of this size, wherever it starts, spans at most 64 pages. */
 #define ANS_MAX_TRANSFER_BYTES (63u * 4096u)
 #define ANS_MAX_SEGMENTS 64
-/* One LUN per namespace, LUN = namespace number - 1 (findings/0090 conclusion 2). */
+/* One LUN per namespace, LUN = namespace number - 1, as stornvme (findings/0092). */
 #define ANS_MAX_LUNS 255
 /* The miniport's own buffer for the data of the commands it runs itself. */
 #define ANS_BOUNCE_BYTES ANS_MAX_TRANSFER_BYTES
+/* Memory ranges of the node Storport hands over: the node lists all of the controller's. */
+#define ANS_NODE_RANGES 64
+/* Blocks of device memory the core holds at once: queues, PRP lists, identify, buffers. */
+#define ANS_DUMP_POOL 16
+
+/* A block of device memory the crash dump's copy keeps to hand out again (ans_env.h). */
+struct ans_pooled {
+    struct ans_dma dma; /* dma.size: how large the block is */
+    bool in_use;
+};
 
 /*
  * The core's environment on Windows (ans_env.h). Every call into the core is made
- * with Storport's interrupt lock held (findings/0071 conclusion 5): HwInterrupt gets it
- * from Storport, HwStartIo, the DPC and HwResetBus through StorPortSynchronizeAccess,
- * and the passive callers (passive initialization, the worker) with ans_env_enter().
- * Only those call the core's calls that wait or allocate; there the environment gives
- * the lock up while it waits or allocates. Once Storport has disconnected the interrupt
+ * with Storport's interrupt lock held (findings/0071): HwInterrupt gets it from
+ * Storport, HwStartIo, the DPC and HwResetBus through StorPortSynchronizeAccess, and the
+ * passive callers (passive initialization, the worker) with ans_env_enter(). Only those
+ * call the core's calls that wait or allocate; there the environment gives the lock up
+ * while it waits or allocates. Once Storport has disconnected the interrupt
  * (ScsiStopAdapter for a stop or a removal), the lock takes nothing and nothing else runs.
  * The crash dump's copy of the driver has no lock, no interrupts and no clock of Storport's:
- * one processor, one call at a time, waits spin (findings/0091 conclusion 2).
+ * one processor, one call at a time, waits spin (findings/0093).
  */
 struct ans_env {
-    void *dev;                                /* the device extension */
-    volatile UCHAR *base[ANS_RGN_COUNT];      /* mapped _CRS memory ranges, in order */
-    ULONG length[ANS_RGN_COUNT];
-    bool dump;                                /* the crash dump's copy (findings/0093) */
-    bool passive;                             /* the lock was taken by ans_env_enter() */
+    void *dev;                             /* the device extension */
+    volatile UCHAR *base[ANS_RGN_COUNT];   /* the mapped ranges the core uses */
+    bool dump;                             /* the crash dump's copy (findings/0093) */
     STOR_LOCK_HANDLE lock;
-    STOR_EVENT wake;                          /* set by the DPC after every interrupt */
-    LARGE_INTEGER freq;                       /* performance counter frequency */
-    volatile LONG mbox_reads;                 /* messages read out of the mailbox FIFO */
-    volatile LONG completions;                /* completions the core took off a queue */
-    volatile bool waiting;                    /* a passive caller sleeps in ans_env_wait() */
+    STOR_EVENT wake;                       /* set by the DPC after every interrupt */
+    LARGE_INTEGER freq;                    /* performance counter frequency */
+    volatile bool waiting;                 /* a passive caller sleeps in ans_env_wait() */
+    struct ans_pooled pool[ANS_DUMP_POOL]; /* the crash dump's copy only */
 };
 
 /* PASSIVE_LEVEL only: take and give back the interrupt lock around a call that waits. */
@@ -77,25 +84,29 @@ struct ans_srb_ext {
 /* A tag the worker uses for a command of its own on the I/O queue. */
 #define ANS_TAG_WORKER ((PSCSI_REQUEST_BLOCK)(ULONG_PTR)1)
 
+/* The worker's own command on the I/O queue. */
+enum ans_worker_cmd {
+    ANS_WCMD_NONE = 0, /* none sent */
+    ANS_WCMD_SENT,     /* with the controller */
+    ANS_WCMD_DONE,     /* ended: worker_cqe says how */
+    ANS_WCMD_LOST,     /* the controller was brought down before it ended */
+};
+
 /*
  * What this copy of the driver leaves for its crash dump copy (findings/0093). HwFindAdapter
  * puts the address into PORT_CONFIGURATION_INFORMATION.MiniportDumpData; Storport copies the
  * pointer when the dump stack is built and hands it to the dump copy's HwFindAdapter. The dump
  * copy is the same file loaded once more, and takes nothing from another build.
  */
-#define ANS_HANDOFF_MAGIC   0x66446e41u /* "AnDf" */
-#define ANS_HANDOFF_VERSION 1
-#define ANS_HANDOFF_BUILD   48
+#define ANS_HANDOFF_MAGIC 0x66446e41u /* "AnDf" */
+#define ANS_HANDOFF_BUILD 48
 struct ans_handoff {
     volatile ULONG magic;                /* 0 while the rest changes; set last, with release */
-    ULONG version;
-    ULONG size;                          /* sizeof(struct ans_handoff) */
-    ULONG core_size;                     /* sizeof(struct ans_core) */
-    ULONG adapter_size;                  /* sizeof(ANS_ADAPTER) */
     char build[ANS_HANDOFF_BUILD];       /* build id and compile time of the copy that filled it */
     const struct ans_core *core;         /* that copy's core */
     volatile UCHAR *base[ANS_RGN_COUNT]; /* its mapped ranges, which the dump copy uses too */
-    ULONG length[ANS_RGN_COUNT];
+    PUCHAR bounce;                       /* its buffer for the data of the start's commands */
+    PHYSICAL_ADDRESS bounce_pa;
     uint32_t sart_version;               /* from _DSD, which the dump copy cannot evaluate */
     bool ioq_registers;
 };
@@ -105,9 +116,6 @@ typedef struct _ANS_ADAPTER {
     struct ans_core core;
     struct ans_config config;
     enum ans_phase phase;                /* where the adapter stands (log.h); also in the log */
-    bool found;                          /* HwFindAdapter succeeded once */
-    bool disk_present;                   /* the controller is up: SCSI answers for the disks */
-    bool dump;                           /* this is the crash dump's copy (findings/0093) */
     struct ans_handoff handoff;          /* what this copy leaves for its crash dump copy */
 
     /* the namespaces as LUNs, and what the SCSI layer reads; under the interrupt lock */
@@ -118,7 +126,6 @@ typedef struct _ANS_ADAPTER {
     uint16_t cntlid;
 
     STOR_DPC dpc;
-    bool dpc_ready;                      /* dpc initialized (HwInitialize) */
 
     /* commands in flight, by tag; under the interrupt lock */
     PSCSI_REQUEST_BLOCK tags[ANS_IO_DEPTH];
@@ -128,30 +135,24 @@ typedef struct _ANS_ADAPTER {
     /* the worker and what it has to do; under the interrupt lock */
     PVOID worker;
     bool worker_queued;                  /* queued or running */
-    STOR_EVENT idle;                     /* set when the worker found nothing more to do */
     PSCSI_REQUEST_BLOCK queue_head, queue_tail;
     PSCSI_REQUEST_BLOCK resets;          /* reset requests waiting for the recovery */
-    bool recover;                        /* recover the controller (HwResetBus, a reset) */
-    bool recovering;                     /* a recovery is due or running: I/O is answered BUSY */
-    bool kick_worker;                    /* after_core() asked for a recovery: queue the worker */
-    bool powered_down;                   /* D3: the controller stays down */
-    bool worker_done;                    /* the worker's own command on the I/O queue ended */
+    bool recover;                        /* recover the controller (a reset, an error) */
+    enum ans_worker_cmd worker_cmd;
     struct ans_completion worker_cqe;
     bool dpc_wanted;                     /* the interrupt handler should queue the DPC */
+    PSCSI_REQUEST_BLOCK pnp_srb;         /* SRB_FUNCTION_PNP of a stop or removal, until the
+                                            worker is idle */
 
-    /* stop and removal */
-    bool pnp_stop;                       /* SRB_FUNCTION_PNP came: ScsiStopAdapter brings it down */
-    PSCSI_REQUEST_BLOCK pnp_srb;         /* that request, until the worker is idle */
-
-    /* the worker's buffer for the data of its commands, physically contiguous */
+    /* the buffer for the data of the worker's and the start's commands, contiguous */
     PUCHAR bounce;
     PHYSICAL_ADDRESS bounce_pa;
 } ANS_ADAPTER, *PANS_ADAPTER;
 
 /*
  * The crash dump's copy gets its device extension from diskdump's 64 KiB heap, which also
- * holds diskdump's own context (about 1.2 KiB) and the block headers (findings/0091
- * conclusion 2): larger, and no dump could be written.
+ * holds diskdump's own context and the block headers (findings/0093): larger, and no dump
+ * could be written.
  */
 C_ASSERT(sizeof(ANS_ADAPTER) <= 60u * 1024u);
 

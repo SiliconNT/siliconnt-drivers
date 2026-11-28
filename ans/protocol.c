@@ -400,7 +400,7 @@ static void query_log(const struct ans_scsi_ctrl *ctrl, uint32_t lun_nsid, bool 
  * dwords minus one, so 1 to 3 bytes give all ones. An "Ex" request, and a controller that
  * takes an offset (LPA bit 2), get NUMDL, NUMDU and the offset; another gets the count
  * in CDW10 bits 27:16 only and no offset, so it sends the log's first part each time
- * (user's decision to do as stornvme does, findings/0092).
+ * (as stornvme does, findings/0092).
  */
 static void log_chunk(const struct ans_scsi_ctrl *ctrl, struct ans_proto_reply *reply)
 {
@@ -563,7 +563,7 @@ static void set_protocol(const struct ans_scsi_ctrl *ctrl, uint32_t lun_nsid, bo
     req = rd32(buf + PS_REQUEST);
     fid = req & 0xff;
     end = (uint64_t)PS_BASE + off + dlen;
-    /* in stornvme's order: PROTOCOL's rows 2-5, then its own (findings/0092) */
+    /* in stornvme's order: PROTOCOL's rows 2-5, then its own */
     if (end > len) {
         answer(reply, ANS_SRB_BAD_SRB_BLOCK_LENGTH);
         return;
@@ -846,11 +846,11 @@ static void firmware_info(const struct ans_scsi_ctrl *ctrl, uint8_t *buf, const 
     for (uint32_t i = 0; i < slots; i++) {
         uint8_t *s = o + head + slot_size * i;
         /*
-         * stornvme (0x14001d914) asks 16 x (i + 2) bytes for either layout, so a version 2
-         * slot can end past the buffer (user's decision, findings/0092).
+         * Each slot inside the request, and the answer stornvme gives when one is not
+         * (0x14001d914); stornvme asks 16 x (i + 2) bytes for either layout.
          */
-        if (dlen < 16 * (i + 2)) {
-            wr32(buf + FW_LENGTH, 16 * (slots + 1));
+        if (dlen < head + slot_size * (i + 1)) {
+            wr32(buf + FW_LENGTH, head + slot_size * slots);
             wr32(buf + IOC_RETURNCODE, RC_OUTPUT_TOO_SMALL);
             answer(reply, ANS_SRB_SUCCESS);
             return;
@@ -1041,11 +1041,8 @@ void ans_proto_command(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *ns
     reply->cmd.step = P_NONE;
     if (!buf || len < 0x14 || rd32(buf + PC_TYPE) != PROTOCOL_NVME)
         return;
-    /*
-     * From 54h bytes on the command (50h-8Fh) is read whatever the length, as stornvme
-     * (0x14001ff30) reads it (user's decision, findings/0092).
-     */
-    if (len < 0x54 || rd32(buf + PC_VERSION) != 1 || rd32(buf + PC_LENGTH) != 0x54 ||
+    /* the header (0-53h) and the command (50h-8Fh) must be in the request */
+    if (len < 0x90 || rd32(buf + PC_VERSION) != 1 || rd32(buf + PC_LENGTH) != 0x54 ||
         rd32(buf + PC_CMDLENGTH) != 0x40) {
         wr32(buf + PC_RETURN, PS_INVALID);
         return;
@@ -1163,15 +1160,15 @@ void ans_proto_done(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *ns, u
             if (0x18 + T_ENTRY * n > size)
                 wr32(buf + T_SIZE, 0x18 + T_ENTRY * n);
             /*
-             * As stornvme (0x140022434-0x140022474): entry i (from 1) is written while
-             * 28h + 16 i fits the request, though the entry ends 14h further on; then the
-             * thresholds of the entries written (user's decision, findings/0092).
+             * As stornvme (0x140022434-0x140022474): the entries that fit the request, then
+             * the thresholds of the entries written (findings/0092). stornvme lets the last
+             * one end past the request.
              */
             uint32_t written = 0;
             for (uint32_t i = 0; i < n; i++) {
                 uint8_t *e = buf + T_INFO + T_ENTRY * i;
                 uint32_t k = i == 0 ? rd16(data + 1) : rd16(data + 0xc8 + 2 * (i - 1));
-                if (i > 0 && 0x28 + T_ENTRY * i > len)
+                if (T_INFO + T_ENTRY * (i + 1) > len)
                     break;
                 wr16(e, i);
                 wr16(e + 2, (uint16_t)ans_kelvin_to_celsius((uint16_t)k));
@@ -1192,7 +1189,7 @@ void ans_proto_done(const struct ans_scsi_ctrl *ctrl, const struct ans_ns *ns, u
                 return;
             }
             {
-                /* into an entry written above, wherever it ends (stornvme 0x1400225f4) */
+                /* into an entry written above (stornvme 0x1400225f4) */
                 int16_t t = ans_kelvin_to_celsius((uint16_t)(cqe->result & 0xffff));
                 if (under) {
                     wr16(e + 6, (uint16_t)t);

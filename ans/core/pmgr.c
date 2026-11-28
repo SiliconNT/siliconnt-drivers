@@ -2,8 +2,8 @@
 /*
  * The reset steps of m1n1 v1.9.9 (809541515659) src/pmgr.c (pmgr_reset_device()) and
  * the bits of src/pmgr.h they use; see LICENSE.m1n1. Only the reset is taken: the
- * register comes from the environment (the ACPI node's fourth memory range), not from
- * a device-table lookup. See SiliconNT findings/0071 conclusion 31 and findings/0072.
+ * register comes from the environment, not from a device-table lookup. Where it is and
+ * what m1n1 does: SiliconNT findings/0086 and findings/0072.
  */
 
 #include "ans_internal.h"
@@ -26,8 +26,7 @@ int ans_pmgr_reset(struct ans_core *core)
 {
     uint32_t reg = ans_read32(core, ANS_RGN_PMGR, PMGR_PS_REG);
 
-    /* all ones is what a refused or dead access reads: writing it back would set the target */
-    if (reg == 0xffffffffu || FIELD_GET(PMGR_PS_ACTUAL, reg) != PMGR_PS_ACTIVE) {
+    if (FIELD_GET(PMGR_PS_ACTUAL, reg) != PMGR_PS_ACTIVE) {
         ans_log(core, "pmgr: will not reset ANS, power state register %08x is not active", reg);
         return ANS_ERR_DEVICE;
     }

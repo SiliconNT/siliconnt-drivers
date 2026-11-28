@@ -4,7 +4,7 @@
  * Changed for SiliconNT: SART only (no DART, no SRAM), no device tree, memory through
  * the environment, and boot and shutdown are steps of a state machine driven by the
  * messages, so the core can take the messages from an interrupt handler and answer
- * them later. See SiliconNT findings/0072.
+ * them later. What m1n1 does: SiliconNT findings/0072.
  */
 
 #include "ans_internal.h"
@@ -105,34 +105,44 @@ static void rtkit_fail(struct ans_core *core, const char *why)
     core->rtkit.phase = RTKIT_FAILED;
 }
 
-static void rtkit_free_buffer(struct ans_core *core, struct rtkit_buffer *bfr)
+/* Returns false when the buffer's SART entry could not be taken back. */
+static bool rtkit_free_buffer(struct ans_core *core, struct rtkit_buffer *bfr)
 {
     struct ans_dma dma = bfr->dma;
+    bool removed;
 
     if (!bfr->held)
-        return;
+        return true;
     /* first out of the core's record, then out of the SART, then back to the environment */
     bfr->held = false;
-    if (!ans_sart_remove(core, dma.dva, dma.size))
+    removed = ans_sart_remove(core, dma.dva, dma.size);
+    if (!removed)
         rtkit_log(core, "sart_remove_allowed_region failed (%016llx, 0x%llx)",
                   (unsigned long long)dma.dva, (unsigned long long)dma.size);
     ans_dma_free(core, &dma);
+    return removed;
 }
 
-/* Gives back every buffer the coprocessor was given. */
-void ans_rtkit_free(struct ans_core *core)
+/*
+ * Gives back every buffer the coprocessor was given. Returns false when a SART entry
+ * could not be taken back: the memory went back all the same, with the coprocessor
+ * stopped.
+ */
+bool ans_rtkit_free(struct ans_core *core)
 {
+    bool removed = true;
+
     for (int i = 0; i < RTKIT_BUF_COUNT; i++)
-        rtkit_free_buffer(core, &core->rtkit.buf[i]);
+        if (!rtkit_free_buffer(core, &core->rtkit.buf[i]))
+            removed = false;
+    return removed;
 }
 
 /*
  * The coprocessor asks for a buffer: allocate it, let the coprocessor reach it through
- * the SART, and tell it the address. Buffers at an address the coprocessor chose
- * itself are refused (m1n1 translated those through a DART, which this controller does
- * not have). Allocation is only allowed inside ans_start() and ans_stop(). A request
- * the core cannot answer is counted and fails the conversation: left unanswered, the
- * coprocessor may hang.
+ * the SART, and tell it the address. Allocation is only allowed inside ans_start() and
+ * ans_stop(). A request the core cannot answer is counted and fails the conversation:
+ * left unanswered, the coprocessor may hang.
  */
 static void rtkit_refuse(struct ans_core *core, uint8_t ep, const char *why)
 {
@@ -145,15 +155,8 @@ static void rtkit_handle_buffer_request(struct ans_core *core, uint8_t ep, uint6
                                         struct rtkit_buffer *bfr, bool can_alloc)
 {
     uint64_t n_4kpages = FIELD_GET(MSG_BUFFER_REQUEST_SIZE, msg0);
-    uint64_t addr = FIELD_GET(MSG_BUFFER_REQUEST_IOVA, msg0);
     uint64_t sz = ALIGN_UP(n_4kpages << 12, 0x4000ull);
 
-    if (addr) {
-        rtkit_log(core, "ep 0x%x asked for a buffer at its own address %016llx", ep,
-                  (unsigned long long)addr);
-        rtkit_refuse(core, ep, "a buffer at its own address");
-        return;
-    }
     if (bfr->held) {
         rtkit_refuse(core, ep, "asked for a second buffer");
         return;
@@ -208,7 +211,7 @@ static void rtkit_crashed(struct ans_core *core)
     core->rtkit.phase = RTKIT_CRASHED;
     rtkit_log(core, "IOP crashed!");
 
-    uint32_t type = ans_dma_read32(core, dma, 0);
+    uint32_t type = ans_dma_read32(dma, 0);
     if (type != CRASHLOG_TYPE_CLHE) {
         rtkit_log(core, "bad crashlog header 0x%x", type);
         return;
@@ -222,10 +225,10 @@ static void rtkit_crashed(struct ans_core *core)
                       (unsigned long long)p);
             return;
         }
-        type = ans_dma_read32(core, dma, p);
+        type = ans_dma_read32(dma, p);
         if (type == CRASHLOG_TYPE_CLHE)
             return;
-        uint32_t len = ans_dma_read32(core, dma, p + 12);
+        uint32_t len = ans_dma_read32(dma, p + 12);
 
         if (type == CRASHLOG_TYPE_CSTR) {
             char text[CRASHLOG_MAX_STRING + 1];
@@ -233,13 +236,13 @@ static void rtkit_crashed(struct ans_core *core)
 
             /* payload byte 0 is the message number, the text starts at payload byte 4 */
             while (i < CRASHLOG_MAX_STRING && p + 20 + i < size && 20 + i < len) {
-                uint8_t c = ans_dma_read8(core, dma, p + 20 + i);
+                uint8_t c = ans_dma_read8(dma, p + 20 + i);
                 if (!c)
                     break;
                 text[i++] = (c >= 0x20 && c < 0x7f) ? (char)c : '?';
             }
             text[i] = '\0';
-            rtkit_log(core, "  Message %u: %s", ans_dma_read8(core, dma, p + 16), text);
+            rtkit_log(core, "  Message %u: %s", ans_dma_read8(dma, p + 16), text);
         } else {
             rtkit_log(core, "  0x%x", type);
         }
@@ -469,7 +472,7 @@ static void rtkit_handle_system(struct ans_core *core, const struct asc_message 
                     break;
                 case MSG_SYSLOG_LOG:
                     if (!ans_asc_send(core, msg))
-                        rtkit_log(core, "failed to ack syslog");
+                        rtkit_fail(core, "failed to ack syslog");
                     break;
                 default:
                     core->stats.msgs_ignored++;
@@ -500,7 +503,7 @@ static void rtkit_handle_system(struct ans_core *core, const struct asc_message 
                 case 0x8:
                 case 0xc:
                     if (!ans_asc_send(core, msg))
-                        rtkit_log(core, "unable to ACK unknown ioreport message");
+                        rtkit_fail(core, "unable to ACK unknown ioreport message");
                     break;
                 default:
                     core->stats.msgs_ignored++;

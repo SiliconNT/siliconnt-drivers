@@ -2,8 +2,8 @@
 <!--
   ans.sys and its INF, built with the EWDK (see ../build.ps1).
   WDK test signing and Inf2Cat are off: ../sign.ps1 makes and signs the catalog.
-  The core (core/) is compiled in from its sources, the same files core/ans_core.vcxproj
-  and the model test build. AnsBuildId (build.ps1 passes the commit) goes into the log;
+  The core (core/) is compiled in from its sources, the same files the firmware builds.
+  AnsBuildId (build.ps1 passes the commit) goes into the log;
   AnsBuildTime (build.ps1 passes the build time) into what the crash dump's copy compares.
 -->
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">

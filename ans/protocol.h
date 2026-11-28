@@ -4,12 +4,12 @@
  * IOCTL_STORAGE_QUERY_PROPERTY and _SET_PROPERTY (protocol-specific data, temperature,
  * endurance), the firmware requests, and SRB_FUNCTION_PROTOCOL_COMMAND (any NVMe command,
  * from IOCTL_STORAGE_PROTOCOL_COMMAND). Each is answered as stornvme.sys answers it
- * (SiliconNT findings/0090 conclusion 6, findings/0092): the same checks, the same NVMe
+ * (SiliconNT findings/0071, findings/0092): the same checks, the same NVMe
  * commands, the same replies. No command is refused for what it does; which ones
  * applications may send is for Storport to say, as on any NVMe disk.
  *
  * Every NVMe command goes through a buffer of the miniport's own (the request's buffer
- * also holds the request's header, which the CPU writes: findings/0090 conclusion 6). The
+ * also holds the request's header, which the CPU writes). The
  * miniport runs the command (struct ans_proto_reply.cmd) where it may wait, then calls
  * ans_proto_done(), which copies the data and writes the reply, or asks for the next
  * command.

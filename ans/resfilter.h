@@ -2,15 +2,14 @@
 /*
  * Keeps only the interrupts the miniport uses in the device's resource requirements.
  *
- * The ACPI node lists every interrupt of the controller (SiliconNT findings/0092): the
- * controller's line and the mailbox's "message received" first, then the mailbox's other
- * three. Those three are level triggered and stay high whenever the mailbox FIFO they watch
- * is empty, and the mailbox has no mask of its own (Linux drivers/soc/apple/mailbox.c,
- * has_irq_controls = false); Storport connects either all of a device's interrupts or the
- * first one only. So the miniport asks Storport, through
+ * The ACPI node lists every interrupt line of the controller, in the order of the device
+ * tree: the controller's own, the mailbox's "message received", and the mailbox's other
+ * lines, which stay high whenever the FIFO they watch is empty, with no mask in the
+ * mailbox (findings/0072, findings/0086). Storport connects every line of a device to the
+ * one HwInterrupt (findings/0071). So the miniport asks Storport, through
  * HwAdapterControl(ScsiAdapterFilterResourceRequirements), to leave out every interrupt
- * after the first ANS_RES_KEEP_INTERRUPTS: storport.h's way to "remove a requirement".
- * The resources stay in the ACPI node for any other driver.
+ * but the two it uses, which _DSD names (dsd.h): storport.h's way to "remove a
+ * requirement". The resources stay in the ACPI node for any other driver.
  *
  * Works on the bytes of an IO_RESOURCE_REQUIREMENTS_LIST (wdm.h), whose layout is written
  * out here so the filter builds without kernel headers and runs in the host test; the
@@ -29,8 +28,6 @@
 
 #include "core/ans_env.h"
 
-#define ANS_RES_KEEP_INTERRUPTS 2
-
 #define ANS_RES_HEADER       32u
 #define ANS_RES_LIST_HEADER  8u
 #define ANS_RES_DESCRIPTOR   32u
@@ -44,12 +41,12 @@ struct ans_res_result {
 };
 
 /*
- * Filters the list at buf in place: in every alternative list, keeps the first `keep`
- * interrupts (with their alternatives) and everything that is not an interrupt; moves what
- * follows up over what was taken out, and lowers Count and ListSize. len is the size of the
- * buffer. Returns false, changing nothing, when the list does not fit into len or into its
- * own ListSize.
+ * Filters the list at buf in place: in every alternative list, keeps the interrupts whose
+ * place among the list's interrupts (counted from 0, alternatives not counted) is in
+ * keep[0..nkeep-1], with their alternatives, and everything that is not an interrupt; moves
+ * what follows up over what was taken out, and lowers Count and ListSize.
  */
-bool ans_res_filter(void *buf, uint32_t len, uint32_t keep, struct ans_res_result *result);
+void ans_res_filter(void *buf, const uint32_t *keep, uint32_t nkeep,
+                    struct ans_res_result *result);
 
 #endif

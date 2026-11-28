@@ -2,7 +2,7 @@
 /*
  * Taken from m1n1 v1.9.9 (809541515659) src/asc.h; see LICENSE.m1n1.
  * Changed for SiliconNT: no device tree, registers through the environment, receive
- * and send rings. The differences and why are in SiliconNT findings/0072.
+ * and send rings. What m1n1 does: SiliconNT findings/0072.
  */
 
 #ifndef ANS_ASC_H

@@ -2,8 +2,7 @@
 /*
  * Taken from m1n1 v1.9.9 (809541515659) src/nvme.h; see LICENSE.m1n1.
  * Changed for SiliconNT: the queue state lives in struct ans_core, and every command
- * goes through one function. See SiliconNT findings/0071 conclusions 19-21, findings/0072
- * and findings/0092.
+ * goes through one function. What m1n1's and Linux's drivers do: SiliconNT findings/0072.
  */
 
 #ifndef ANS_NVME_H
@@ -70,7 +69,7 @@ struct ans_nvme {
  * number in the NVMMU, which both queues share: 0 on the admin queue, tag + 1 on the I/O
  * queue.
  */
-int ans_nvme_submit(struct ans_core *core, enum ans_nvme_queue queue, uint32_t slot,
-                    const struct ans_nvme_cmd *cmd);
+void ans_nvme_submit(struct ans_core *core, enum ans_nvme_queue queue, uint32_t slot,
+                     const struct ans_nvme_cmd *cmd);
 
 #endif

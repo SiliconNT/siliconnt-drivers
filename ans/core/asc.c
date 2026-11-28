@@ -2,7 +2,7 @@
 /*
  * Taken from m1n1 v1.9.9 (809541515659) src/asc.c; see LICENSE.m1n1.
  * Changed for SiliconNT: no device tree, registers through the environment, receive
- * and send rings. The differences and why are in SiliconNT findings/0072.
+ * and send rings. What m1n1 does: SiliconNT findings/0072.
  */
 
 #include "ans_internal.h"
@@ -69,13 +69,10 @@ static bool asc_fifo_recv(struct ans_core *core, struct asc_message *msg)
     return true;
 }
 
-/* At most this many messages per call, so a broken mailbox cannot keep us here. */
-#define ASC_DRAIN_MAX 256
-
 /*
  * Empties the hardware FIFO into the receive ring. The "message received" line stays
  * high while the FIFO is not empty and the mailbox has no interrupt mask, so the
- * interrupt handler must empty it every time (findings/0071 conclusion 3). When the
+ * interrupt handler must empty it every time (findings/0072). When the
  * ring is full the message is dropped, counted and logged, and the conversation with
  * the coprocessor fails (rtkit.c). Returns how many were taken out.
  */
@@ -85,7 +82,7 @@ uint32_t ans_asc_drain(struct ans_core *core)
     struct asc_message msg;
     uint32_t n = 0;
 
-    while (n < ASC_DRAIN_MAX && asc_fifo_recv(core, &msg)) {
+    while (asc_fifo_recv(core, &msg)) {
         n++;
         if (asc->rx_tail - asc->rx_head == ASC_RX_RING) {
             asc->lost = true;
@@ -106,7 +103,7 @@ uint32_t ans_asc_discard(struct ans_core *core)
     struct asc_message msg;
     uint32_t n = 0;
 
-    while (n < ASC_DRAIN_MAX && asc_fifo_recv(core, &msg)) {
+    while (asc_fifo_recv(core, &msg)) {
         ans_log(core, "asc: discarded message %016llx ep 0x%x", (unsigned long long)msg.msg0,
                 msg.msg1);
         n++;

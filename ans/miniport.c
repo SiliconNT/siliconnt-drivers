@@ -3,13 +3,13 @@
  * ans: Storport miniport for the internal disk controller of Apple silicon Macs (ANS).
  *
  * The device is ACPI\SLNT0001, the ANS0 node the SiliconNT firmware builds from the
- * Apple device tree. The miniport uses its first four memory ranges (NVMe, coprocessor
- * and mailbox, SART, the controller's power state register), its first two interrupts
- * (controller, mailbox "message received") and its _DSD ("sart-version" and, on some
- * machines, "nvme-secure-bar"): SiliconNT findings/0062 conclusions 1, 2; findings/0092.
+ * Apple device tree. The node describes the whole controller; the miniport takes from it,
+ * by the names _DSD gives them (dsd.h), the four register ranges the core uses and the two
+ * interrupt lines it needs, and "sart-version" and "nvme-secure-bar".
  *
- * How it is built, and why, is SiliconNT findings/0071, findings/0073 and findings/0092.
- * In short:
+ * What Storport does with a miniport like this one: SiliconNT findings/0071; what
+ * Windows's own NVMe driver does, which this one follows: findings/0092; the crash dump:
+ * findings/0093. In short:
  *   - Everything that touches the controller is the core (core/, ans_core.h). This file
  *     never touches a register or a queue itself.
  *   - Windows controls the whole disk, as on any computer: each namespace is a LUN
@@ -17,21 +17,22 @@
  *     driver answers it (scsi.c, protocol.c). Reads, writes, flushes and deallocations go
  *     to the core from HwStartIo with the physical addresses Storport gives; requests
  *     that need admin commands go to a worker at PASSIVE_LEVEL.
- *   - HwFindAdapter maps the ranges, reads _DSD, and checks the controller was handed
- *     over stopped (ans_probe()). The coprocessor is started in the passive
- *     initialization routine, after the interrupts are connected (ans_start(), which
- *     tries again when nobody answered).
+ *   - The resource filter, before HwFindAdapter, leaves Storport only the two lines.
+ *     HwFindAdapter maps the ranges, reads _DSD, and checks the controller was handed
+ *     over stopped (ans_probe()). The controller is started in the passive
+ *     initialization routine, after the interrupts are connected, with what stornvme
+ *     sends at every start (start_controller()).
  *   - A command that times out: Storport sends a reset (or calls HwResetBus); the worker
- *     brings the controller down the normal way and up again (ans_stop(), ans_start()),
- *     completes what was in flight with SRB_STATUS_BUS_RESET for Windows to send again,
- *     and then the reset.
+ *     brings the controller down the normal way (ans_stop()), completes what was in
+ *     flight with SRB_STATUS_BUS_RESET for Windows to send again, brings the controller
+ *     up again, and then completes the reset.
  *   - Shutdown brings the controller down in the worker (SRB_FUNCTION_POWER, D3); a
  *     stop or removal in ScsiStopAdapter, which Storport calls at PASSIVE_LEVEL with the
  *     interrupts disconnected. Either way it can be started again.
- *   - Crash dump (findings/0093): diskdump.sys loads this file once more as "dump_ans.sys"
- *     and calls it at the crash, on one processor with interrupts off. That copy takes the
- *     core over from this one (struct ans_handoff, MiniportDumpData), brings the controller
- *     down the normal way and up again in this one's memory, all by polling, and writes.
+ *   - Crash dump: diskdump.sys loads this file once more as "dump_ans.sys" and calls it
+ *     at the crash, on one processor with interrupts off. That copy takes the core over
+ *     from this one (struct ans_handoff, MiniportDumpData), brings the controller down the
+ *     normal way and up again in this one's memory, all by polling, and writes.
  *     Hibernation is not supported: loaded for it, the copy refuses the adapter.
  */
 
@@ -70,7 +71,7 @@
 /* STORAGE_BUS_TYPE BusTypeNvme (ntddstor.h, which storport.h does not include). */
 #define ANS_BUS_TYPE_NVME 0x11
 
-/* SrbFlags bit 0: a request for the adapter, not a LUN (findings/0090 conclusion 6). */
+/* SrbFlags bit 0: a request for the adapter, not a LUN (findings/0071). */
 #define SRB_FLAGS_ADAPTER_REQUEST_BIT 0x00000001
 
 /* How long Storport holds new requests during a recovery (as stornvme, 0x170f0). */
@@ -78,6 +79,22 @@
 
 /* How long the worker gives a command of its own when the request names no time. */
 #define WORKER_TIMEOUT_US (10u * 1000000u)
+
+/* The admin commands stornvme sends at every start, and how long it waits for each. */
+#define START_COMMAND_US        (10u * 1000000u)
+#define NVME_ADMIN_IDENTIFY     0x06
+#define NVME_ADMIN_SET_FEATURES 0x09
+#define NVME_ADMIN_GET_FEATURES 0x0a
+#define NVME_ID_CNS_CMD_SET     0x06      /* identify for an I/O command set */
+#define NVME_FEAT_ARBITRATION   0x01
+#define NVME_FEAT_TEMPERATURE   0x04
+#define NVME_FEAT_VWC           0x06
+#define NVME_FEAT_QUEUES        0x07
+#define NVME_FEAT_COALESCING    0x08
+#define NVME_FEAT_SEL_SUPPORTED (3u << 8) /* SEL: the supported capabilities */
+#define NVME_FEAT_CAP_SAVEABLE  0x1
+#define NVME_ONCS_SAVE_SELECT   0x10      /* Save field and Select field supported */
+#define NVME_NSID_ALL           0xffffffffu
 
 /* How many lines of a kind are logged before only the counters go on (log.h). */
 #define LOG_CAP_UNKNOWN  64
@@ -112,25 +129,6 @@ static long g_logged_unknown, g_logged_io, g_logged_early, g_logged_worker;
 static bool log_quota(long *counter, long cap)
 {
     return InterlockedIncrement(counter) <= cap;
-}
-
-static const char *state_name(enum ans_state s)
-{
-    switch (s) {
-        case ANS_OFF:
-            return "off";
-        case ANS_STARTING:
-            return "starting";
-        case ANS_READY:
-            return "ready";
-        case ANS_STOPPING:
-            return "stopping";
-        case ANS_FAILED:
-            return "failed";
-        case ANS_CRASHED:
-            return "crashed";
-    }
-    return "?";
 }
 
 static void set_phase(PANS_ADAPTER a, enum ans_phase phase)
@@ -202,7 +200,7 @@ static void finish(PANS_ADAPTER a, PSCSI_REQUEST_BLOCK srb, const struct ans_scs
     /*
      * As stornvme: the transfer length only when the answer has one (an error leaves it as
      * the request came), the sense whatever SRB_FLAGS_DISABLE_AUTOSENSE says and without
-     * changing SenseInfoBufferLength (findings/0092 conclusion 7).
+     * changing SenseInfoBufferLength (findings/0092).
      */
     if (r->status != ANS_SCSI_GOOD)
         srb->ScsiStatus = r->status;
@@ -239,8 +237,8 @@ static void busy(PANS_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
 
 /*
  * Completes every command the controller had, after it stopped without finishing them
- * (ans_stop(), ans_halt(), a crash): the controller does no more DMA, so the memory can
- * go back. Windows sends them again. Under the interrupt lock.
+ * (ans_stop(), a crash): the controller does no more DMA, so the memory can go back.
+ * Windows sends them again. Under the interrupt lock.
  */
 static void fail_in_flight(PANS_ADAPTER a, const char *why)
 {
@@ -253,31 +251,30 @@ static void fail_in_flight(PANS_ADAPTER a, const char *why)
             continue;
         a->tags[tag] = NULL;
         if (srb == ANS_TAG_WORKER) {
-            a->worker_done = true;
-            a->worker_cqe.status = -1; /* did not end */
+            a->worker_cmd = ANS_WCMD_LOST;
             continue;
         }
         complete(a, srb, SRB_STATUS_BUS_RESET);
         n++;
     }
     if (n) {
-        ans_log_add(ANS_LC_READS_ABORTED, (long)n);
+        ans_log_add(ANS_LC_IO_ABORTED, (long)n);
         ans_log("io: %u in flight completed with BUS_RESET (%s)", n, why);
     }
 }
 
 /*
  * The crash dump's copy recovers nothing: stornvme's HwResetBus does nothing in its crash
- * dump mode either (findings/0093). Once the core says the controller is not ready (the
+ * dump mode either (findings/0092). Once the core says the controller is not ready (the
  * coprocessor crashed, or the conversation with it failed: nothing stornvme has), what is
  * in flight fails, and so does every later request (no_device()); diskdump gives the write
- * up. Left in flight, diskdump would wait for it for ever.
+ * up. Left in flight, diskdump would wait for it for ever (findings/0093).
  */
 static void dump_lost(PANS_ADAPTER a, const char *why)
 {
     ans_log("dump: %s: controller %s, no more writes", why,
-            state_name(ans_get_state(&a->core)));
-    a->disk_present = false;
+            ans_state_name(ans_get_state(&a->core)));
+    set_phase(a, ANS_PHASE_STOPPED);
     for (ULONG tag = 0; tag < ANS_IO_DEPTH; tag++) {
         PSCSI_REQUEST_BLOCK srb = a->tags[tag];
 
@@ -293,22 +290,22 @@ static void dump_lost(PANS_ADAPTER a, const char *why)
  * A crash stopped it on the spot, so what was in flight is completed now. A failed
  * conversation with the coprocessor left it running, its DMA perhaps still going, so
  * what is in flight stays until the recovery has brought it down. Either way the worker
- * recovers it (findings/0092 conclusion 10); meanwhile requests are answered BUSY.
+ * recovers it, as stornvme recovers (findings/0092); meanwhile requests are answered BUSY.
  */
 static void after_core(PANS_ADAPTER a, const char *why)
 {
     enum ans_state s = ans_get_state(&a->core);
 
-    if (a->dump && a->disk_present && s != ANS_READY) {
-        dump_lost(a, why);
-    } else if (a->disk_present && s != ANS_READY) {
-        ans_log("%s: controller went from ready to %s: recovering", why, state_name(s));
-        a->disk_present = false;
-        a->recovering = true;
-        a->recover = true;
-        a->kick_worker = true;
-        if (s == ANS_CRASHED)
-            fail_in_flight(a, "coprocessor crashed");
+    if (a->phase == ANS_PHASE_UP && s != ANS_READY) {
+        if (a->env.dump) {
+            dump_lost(a, why);
+        } else {
+            ans_log("%s: controller went from ready to %s: recovering", why, ans_state_name(s));
+            set_phase(a, ANS_PHASE_RECOVERING);
+            a->recover = true;
+            if (s == ANS_CRASHED)
+                fail_in_flight(a, "coprocessor crashed");
+        }
     }
     copy_stats(a);
 }
@@ -319,22 +316,20 @@ static void after_core(PANS_ADAPTER a, const char *why)
  */
 static void controller_fatal(PANS_ADAPTER a, const char *why)
 {
-    if (!a->disk_present || !ans_fatal(&a->core))
+    if (a->phase != ANS_PHASE_UP || !ans_fatal(&a->core))
         return;
-    if (a->dump) {
+    if (a->env.dump) {
         /*
          * stornvme in its crash dump mode tries an asynchronous reset, which cannot get a
          * work item there, and goes on: the request ended with its error, later ones are
-         * sent (findings/0093).
+         * sent (findings/0092).
          */
         ans_log("dump: %s: CSTS says the controller failed; nothing is done", why);
         return;
     }
     ans_log("%s: CSTS says the controller failed: recovering", why);
-    a->disk_present = false;
-    a->recovering = true;
+    set_phase(a, ANS_PHASE_RECOVERING);
     a->recover = true;
-    a->kick_worker = true;
     a->dpc_wanted = true;
     ans_cancel_admin(&a->core); /* the worker's command would get no answer */
 }
@@ -362,7 +357,6 @@ static void refresh_luns(PANS_ADAPTER a)
         a->serial[i] = info->serial[i];
     a->cntlid = info->cntlid;
     a->ctrl.max_transfer = ANS_MAX_TRANSFER_BYTES;
-    a->ctrl.temp_threshold = info->temp_threshold;
     a->ctrl.state = &a->scsi_state;
     a->scsi_state.unit_started = true; /* stornvme's start leaves the unit started, and its
                                           count of STOPs as it was */
@@ -376,10 +370,163 @@ static void refresh_luns(PANS_ADAPTER a)
 }
 
 /* --------------------------------------------------------------------------------- */
+/* Bringing the controller up, with what stornvme sends at every start                  */
+
+static void admin_cmd(struct ans_nvme_cmd *cmd, uint8_t opcode, uint32_t cdw10, uint32_t cdw11)
+{
+    RtlZeroMemory(cmd, sizeof(*cmd));
+    cmd->opcode = opcode;
+    cmd->cdw10 = cdw10;
+    cmd->cdw11 = cdw11;
+}
+
+/*
+ * One of stornvme's start commands, its data (if any) in the bounce buffer. Returns the
+ * core's result: anything but ANS_OK means it did not end, and the admin queue is lost.
+ * An error status is logged; whether it matters is the caller's to say.
+ */
+static int start_command(PANS_ADAPTER a, const char *what, const struct ans_nvme_cmd *cmd,
+                         bool data, struct ans_completion *cqe)
+{
+    struct ans_segment seg;
+    int r;
+
+    seg.addr = (uint64_t)a->bounce_pa.QuadPart;
+    seg.len = 4096;
+    r = ans_admin(&a->core, cmd, data ? &seg : NULL, data ? 1 : 0, START_COMMAND_US, cqe);
+    if (r)
+        ans_log("start: %s not answered (%d)", what, r);
+    else if (!ans_nvme_ok(cqe->status))
+        ans_log("start: %s: status 0x%x", what, (unsigned)cqe->status);
+    return r;
+}
+
+/*
+ * ans_start() calls this once the controller is identified (ans_config.before_queues):
+ * what stornvme sends there (findings/0092). The NVM command set's identify data (CNS 06h)
+ * whenever the controller was identified; the number of I/O queues, which must be granted;
+ * interrupt coalescing (none) and the arbitration burst, but not in its crash dump mode.
+ * The error statuses of all but the number of queues do not matter, as to stornvme.
+ */
+static int before_queues(struct ans_core *core, void *ctx)
+{
+    PANS_ADAPTER a = ctx;
+    const struct ans_info *info = ans_get_info(core);
+    const volatile ULONGLONG *page = (const volatile ULONGLONG *)a->bounce;
+    struct ans_nvme_cmd cmd;
+    struct ans_completion cqe;
+    int r;
+
+    if (a->config.identify != ANS_IDENTIFY_NONE) {
+        if (a->config.identify == ANS_IDENTIFY_ALL) {
+            a->ctrl.dmrl = 0;
+            a->ctrl.dmsl = 0;
+        }
+        admin_cmd(&cmd, NVME_ADMIN_IDENTIFY, NVME_ID_CNS_CMD_SET, 0);
+        cmd.nsid = NVME_NSID_ALL;
+        r = start_command(a, "identify command set", &cmd, true, &cqe);
+        if (r)
+            return r;
+        if (ans_nvme_ok(cqe.status)) {
+            a->ctrl.dmrl = (uint8_t)(page[0] >> 24);
+            a->ctrl.dmsl = page[1];
+            ans_log("start: command set limits: DMRL %u, DMSL 0x%llx", a->ctrl.dmrl,
+                    (unsigned long long)a->ctrl.dmsl);
+        }
+    }
+    admin_cmd(&cmd, NVME_ADMIN_SET_FEATURES, NVME_FEAT_QUEUES, 0);
+    r = start_command(a, "set number of queues", &cmd, false, &cqe);
+    if (r)
+        return r;
+    if (!ans_nvme_ok(cqe.status))
+        return ANS_ERR_DEVICE;
+    if (a->env.dump)
+        return ANS_OK;
+    admin_cmd(&cmd, NVME_ADMIN_SET_FEATURES, NVME_FEAT_COALESCING, 0);
+    r = start_command(a, "set interrupt coalescing", &cmd, false, &cqe);
+    if (r)
+        return r;
+    admin_cmd(&cmd, NVME_ADMIN_SET_FEATURES, NVME_FEAT_ARBITRATION, info->rab < 7 ? info->rab : 7);
+    return start_command(a, "set arbitration", &cmd, false, &cqe);
+}
+
+/*
+ * What stornvme sends once the I/O queues are made (findings/0092): whether the write cache
+ * setting can be saved (only with a volatile write cache, a version above 1.0 and ONCS
+ * saying Get Features takes a Select field); the over temperature threshold, but not in its
+ * crash dump mode; the write cache setting a MODE SELECT made, again, when the controller
+ * cannot save it. Their error statuses do not matter. Not sent: log pages C0h, C1h,
+ * feature D0h and the asynchronous event configuration.
+ */
+static int after_queues(PANS_ADAPTER a)
+{
+    const struct ans_info *info = ans_get_info(&a->core);
+    uint32_t major = info->vs >> 16;
+    uint32_t minor = (info->vs >> 8) & 0xff;
+    struct ans_nvme_cmd cmd;
+    struct ans_completion cqe;
+    int r;
+
+    a->ctrl.wc_saveable = false;
+    a->ctrl.temp_threshold = 0xffff;
+    if ((info->vwc & 1) && !(major <= 1 && minor == 0) && (info->oncs & NVME_ONCS_SAVE_SELECT)) {
+        admin_cmd(&cmd, NVME_ADMIN_GET_FEATURES, NVME_FEAT_VWC | NVME_FEAT_SEL_SUPPORTED, 0);
+        r = start_command(a, "write cache capabilities", &cmd, false, &cqe);
+        if (r)
+            return r;
+        a->ctrl.wc_saveable = ans_nvme_ok(cqe.status) && (cqe.result & NVME_FEAT_CAP_SAVEABLE);
+    }
+    ans_log("start: write cache setting %s be saved", a->ctrl.wc_saveable ? "can" : "cannot");
+    if (!a->env.dump) {
+        admin_cmd(&cmd, NVME_ADMIN_GET_FEATURES, NVME_FEAT_TEMPERATURE, 0);
+        r = start_command(a, "get temperature threshold", &cmd, false, &cqe);
+        if (r)
+            return r;
+        if (ans_nvme_ok(cqe.status))
+            a->ctrl.temp_threshold = (uint16_t)cqe.result;
+    }
+    if (a->scsi_state.write_cache != ANS_WC_LEAVE && (info->vwc & 1) && !a->ctrl.wc_saveable) {
+        admin_cmd(&cmd, NVME_ADMIN_SET_FEATURES, NVME_FEAT_VWC,
+                  a->scsi_state.write_cache == ANS_WC_ON ? 1 : 0);
+        return start_command(a, "set the write cache again", &cmd, false, &cqe);
+    }
+    return ANS_OK;
+}
+
+/*
+ * Brings the controller up and sends what stornvme sends after its start; when that is not
+ * answered, brings it down again. Under the interrupt lock (passive callers), or in the
+ * crash dump's copy.
+ */
+static int start_controller(PANS_ADAPTER a, enum ans_identify identify)
+{
+    int r;
+
+    a->config.identify = identify;
+    r = ans_start(&a->core, &a->env, &a->config);
+    if (r == ANS_OK) {
+        r = after_queues(a);
+        if (r) {
+            ans_log("start: bringing the controller down again");
+            ans_stop(&a->core);
+        }
+    }
+    ans_log_set(ANS_LC_START_RESULT, r);
+    return r;
+}
+
+/* --------------------------------------------------------------------------------- */
 /* The worker                                                                           */
 
 /* Queues the worker. At or below DISPATCH_LEVEL, not under the interrupt lock. */
 static void queue_worker(PANS_ADAPTER a);
+
+/* Makes the worker's admin command give up; a start's commands go on. Under the lock. */
+static void cancel_worker_command(PANS_ADAPTER a)
+{
+    if (a->phase == ANS_PHASE_UP)
+        ans_cancel_admin(&a->core);
+}
 
 static BOOLEAN sync_enqueue(PVOID dev, PVOID context)
 {
@@ -387,14 +534,14 @@ static BOOLEAN sync_enqueue(PVOID dev, PVOID context)
     PSCSI_REQUEST_BLOCK srb = context;
     struct ans_srb_ext *e = ext_of(srb);
     /* during a stop or removal nothing queues the worker: ScsiStopAdapter takes what waits */
-    bool need = !a->worker_queued && !a->pnp_stop;
+    bool need = !a->worker_queued && a->phase != ANS_PHASE_PNP_STOPPING;
 
     e->next = NULL;
     if (e->job == ANS_JOB_RESET) {
         e->next = a->resets;
         a->resets = srb;
         a->recover = true;
-        ans_cancel_admin(&a->core); /* the worker's command gives up: the recovery comes next */
+        cancel_worker_command(a); /* the recovery comes next */
     } else {
         if (a->queue_tail)
             ext_of(a->queue_tail)->next = srb;
@@ -418,35 +565,32 @@ static void to_worker(PANS_ADAPTER a, PSCSI_REQUEST_BLOCK srb, enum ans_job job)
 static BOOLEAN sync_recover_wanted(PVOID dev, PVOID context)
 {
     PANS_ADAPTER a = dev;
-    bool need = !a->worker_queued && !a->pnp_stop;
+    bool need = !a->worker_queued && a->phase != ANS_PHASE_PNP_STOPPING;
 
     UNREFERENCED_PARAMETER(context);
     a->recover = true;
     if (need)
         a->worker_queued = true;
-    ans_cancel_admin(&a->core);
+    cancel_worker_command(a);
     return need ? TRUE : FALSE;
 }
 
-/* after_core() asked for a recovery: the worker is queued unless it runs already. */
+/* A recovery after_core() or controller_fatal() asked for: the worker unless it runs. */
 static BOOLEAN sync_kick(PVOID dev, PVOID context)
 {
     PANS_ADAPTER a = dev;
-    bool need;
+    bool need = a->recover && !a->worker_queued && a->phase != ANS_PHASE_PNP_STOPPING;
 
     UNREFERENCED_PARAMETER(context);
-    if (!a->kick_worker)
-        return FALSE;
-    a->kick_worker = false;
-    need = !a->worker_queued && !a->pnp_stop;
     if (need)
         a->worker_queued = true;
     return need ? TRUE : FALSE;
 }
 
+/* Not under the lock; looks first without it, then again with it. */
 static void kick_worker(PANS_ADAPTER a)
 {
-    if (a->kick_worker && StorPortSynchronizeAccess(a, sync_kick, NULL))
+    if (a->recover && !a->worker_queued && StorPortSynchronizeAccess(a, sync_kick, NULL))
         queue_worker(a);
 }
 
@@ -467,15 +611,14 @@ static BOOLEAN sync_fail_queue(PVOID dev, PVOID context)
         complete(a, srb, SRB_STATUS_ERROR);
     }
     a->queue_tail = NULL;
-    while (a->resets && !a->pnp_stop) {
+    while (a->resets && a->phase != ANS_PHASE_PNP_STOPPING) {
         PSCSI_REQUEST_BLOCK srb = a->resets;
         a->resets = ext_of(srb)->next;
         complete(a, srb, SRB_STATUS_ERROR);
     }
     a->recover = false;
-    if (!a->disk_present) /* no recovery will come: not BUSY any more */
-        a->recovering = false;
-    a->kick_worker = false;
+    if (a->phase == ANS_PHASE_RECOVERING) /* no recovery will come: not BUSY any more */
+        set_phase(a, ANS_PHASE_STOPPED);
     a->worker_queued = false;
     *pnp = a->pnp_srb;
     a->pnp_srb = NULL;
@@ -484,8 +627,7 @@ static BOOLEAN sync_fail_queue(PVOID dev, PVOID context)
 
 static void queue_worker(PANS_ADAPTER a)
 {
-    ULONG status = a->worker ? StorPortQueueWorkItem(a, AnsWork, a->worker, NULL)
-                             : STOR_STATUS_UNSUCCESSFUL;
+    ULONG status = StorPortQueueWorkItem(a, AnsWork, a->worker, NULL);
 
     if (status == STOR_STATUS_SUCCESS)
         return;
@@ -511,11 +653,17 @@ VOID AnsTimer(PVOID dev)
 }
 
 /* What the worker does next. */
+enum job_kind {
+    JOB_RECOVER, /* recover the controller */
+    JOB_REQUEST, /* srb */
+    JOB_IDLE,    /* nothing more; srb: an SRB_FUNCTION_PNP request to complete, or NULL */
+    JOB_DROPPED, /* as JOB_IDLE, and a recovery that was asked for will not come (a stop or
+                    removal): what AnsResetBus() paused is resumed */
+};
+
 struct job {
-    bool recover;
-    bool dropped; /* a recovery asked for that will not come (a stop or removal) */
+    enum job_kind kind;
     PSCSI_REQUEST_BLOCK srb;
-    PSCSI_REQUEST_BLOCK pnp; /* idle now: complete this SRB_FUNCTION_PNP request */
 };
 
 static BOOLEAN sync_take_job(PVOID dev, PVOID context)
@@ -523,11 +671,8 @@ static BOOLEAN sync_take_job(PVOID dev, PVOID context)
     PANS_ADAPTER a = dev;
     struct job *j = context;
 
-    j->recover = false;
-    j->dropped = false;
     j->srb = NULL;
-    j->pnp = NULL;
-    if (a->pnp_stop) {
+    if (a->phase == ANS_PHASE_PNP_STOPPING) {
         /*
          * A stop or removal: nothing more is started. What waits is given back for Windows
          * to send again; resets wait for ScsiStopAdapter (stop_for_pnp()).
@@ -538,25 +683,26 @@ static BOOLEAN sync_take_job(PVOID dev, PVOID context)
             complete(a, srb, SRB_STATUS_BUS_RESET);
         }
         a->queue_tail = NULL;
-        j->dropped = a->recover;
+        j->kind = a->recover ? JOB_DROPPED : JOB_IDLE;
         a->recover = false;
-        a->kick_worker = false;
         a->worker_queued = false;
-        j->pnp = a->pnp_srb;
+        j->srb = a->pnp_srb;
         a->pnp_srb = NULL;
         return TRUE;
     }
     if (a->recover) {
-        j->recover = true;
+        j->kind = JOB_RECOVER;
         return TRUE;
     }
     if (a->queue_head) {
+        j->kind = JOB_REQUEST;
         j->srb = a->queue_head;
         a->queue_head = ext_of(j->srb)->next;
         if (!a->queue_head)
             a->queue_tail = NULL;
         return TRUE;
     }
+    j->kind = JOB_IDLE;
     a->worker_queued = false;
     return TRUE;
 }
@@ -564,7 +710,7 @@ static BOOLEAN sync_take_job(PVOID dev, PVOID context)
 /* The time a request gives its commands, a second short of Storport's own timeout. */
 static uint32_t timeout_us(PSCSI_REQUEST_BLOCK srb)
 {
-    ULONG s = srb ? srb->TimeOutValue : 0;
+    ULONG s = srb->TimeOutValue;
 
     if (s == 0)
         return WORKER_TIMEOUT_US;
@@ -580,7 +726,7 @@ static uint32_t timeout_us(PSCSI_REQUEST_BLOCK srb)
  */
 static bool worker_may_send(PANS_ADAPTER a)
 {
-    return a->disk_present && !a->recover && !a->pnp_stop;
+    return a->phase == ANS_PHASE_UP && !a->recover;
 }
 
 static void copy_bytes(PUCHAR to, const UCHAR *from, ULONG n)
@@ -595,7 +741,6 @@ struct io_cmd {
     struct ans_segment seg;
     uint32_t nsegs;
     int result;
-    ULONG tag;
 };
 
 static BOOLEAN sync_submit_worker(PVOID dev, PVOID context)
@@ -614,24 +759,31 @@ static BOOLEAN sync_submit_worker(PVOID dev, PVOID context)
             break;
     if (tag == ANS_IO_DEPTH)
         return TRUE;
-    a->tags[tag] = ANS_TAG_WORKER;
-    a->worker_done = false;
-    c->tag = tag;
     c->result = ans_command(&a->core, (uint16_t)tag, c->cmd, c->nsegs ? &c->seg : NULL,
                             c->nsegs);
-    if (c->result != ANS_OK)
-        a->tags[tag] = NULL;
+    if (c->result == ANS_OK) {
+        a->tags[tag] = ANS_TAG_WORKER;
+        a->worker_cmd = ANS_WCMD_SENT;
+    }
     return TRUE;
 }
+
+/* Whether the worker's command is no longer with the controller; then *cqe how it ended. */
+struct worker_end {
+    enum ans_worker_cmd cmd;
+    struct ans_completion cqe;
+};
 
 static BOOLEAN sync_worker_done(PVOID dev, PVOID context)
 {
     PANS_ADAPTER a = dev;
-    struct ans_completion *cqe = context;
+    struct worker_end *end = context;
 
-    if (!a->worker_done)
+    if (a->worker_cmd == ANS_WCMD_SENT)
         return FALSE;
-    *cqe = a->worker_cqe;
+    end->cmd = a->worker_cmd;
+    end->cqe = a->worker_cqe;
+    a->worker_cmd = ANS_WCMD_NONE;
     return TRUE;
 }
 
@@ -656,8 +808,6 @@ static ULONGLONG now_ticks(PANS_ADAPTER a)
 /* usec in ticks of the performance counter; times are compared as tick differences. */
 static ULONGLONG us_to_ticks(PANS_ADAPTER a, uint32_t usec)
 {
-    if (a->env.freq.QuadPart <= 0)
-        return usec;
     return (ULONGLONG)usec * (ULONGLONG)a->env.freq.QuadPart / 1000000ull;
 }
 
@@ -668,21 +818,24 @@ static ULONGLONG us_to_ticks(PANS_ADAPTER a, uint32_t usec)
 static bool run_io(PANS_ADAPTER a, struct io_cmd *c, uint32_t usec, struct ans_completion *cqe)
 {
     ULONGLONG t0 = now_ticks(a), limit = us_to_ticks(a, usec);
+    struct worker_end end;
 
     for (;;) { /* a tag: Storport's requests may hold them all for a moment */
         StorPortSynchronizeAccess(a, sync_submit_worker, c);
         if (c->result != ANS_ERR_BUSY)
             break;
-        if (now_ticks(a) - t0 > limit || a->recover || a->pnp_stop)
+        if (now_ticks(a) - t0 > limit || a->recover || a->phase == ANS_PHASE_PNP_STOPPING)
             return false;
         worker_sleep(a, 1000);
     }
     if (c->result != ANS_OK)
         return false;
     for (;;) {
-        if (StorPortSynchronizeAccess(a, sync_worker_done, cqe))
-            return cqe->status >= 0;
-        if (now_ticks(a) - t0 > limit || a->recover || a->pnp_stop)
+        if (StorPortSynchronizeAccess(a, sync_worker_done, &end)) {
+            *cqe = end.cqe;
+            return end.cmd == ANS_WCMD_DONE;
+        }
+        if (now_ticks(a) - t0 > limit || a->recover || a->phase == ANS_PHASE_PNP_STOPPING)
             return false; /* still with the controller: the recovery or the stop takes it back */
         worker_sleep(a, 10000);
     }
@@ -700,10 +853,6 @@ static bool run_command(PANS_ADAPTER a, const struct ans_scsi_admin *ad, bool io
     int r;
 
     ans_log_add(ANS_LC_WORKER_COMMANDS, 1);
-    if (ad->bytes > ANS_BOUNCE_BYTES || !a->bounce) {
-        ans_log_add(ANS_LC_WORKER_FAILED, 1);
-        return false;
-    }
     /*
      * What the request has. A WRITE BUFFER longer than its request goes out as stornvme
      * sends it: the controller takes the rest from what the bounce buffer holds, as
@@ -724,7 +873,6 @@ static bool run_command(PANS_ADAPTER a, const struct ans_scsi_admin *ad, bool io
         c.cmd = &ad->cmd;
         c.seg = seg;
         c.nsegs = seg.len ? 1 : 0;
-        c.tag = 0;
         if (run_io(a, &c, usec, cqe))
             return true;
         ans_log_add(ANS_LC_WORKER_FAILED, 1);
@@ -775,8 +923,9 @@ static void work_scsi(PANS_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
         ans_scsi_admin_done(&a->ctrl, ns, nsid, srb->Cdb, srb->CdbLength, buf, len,
                             ok ? &cqe : NULL, a->bounce, r);
     }
-    if (r->reset_controller)
-        recover_controller(a, "a new firmware takes effect", ANS_IDENTIFY_CONTROLLER);
+    if (r->reset_controller &&
+        !recover_controller(a, "a new firmware takes effect", ANS_IDENTIFY_CONTROLLER))
+        ans_scsi_plain_fail(r, SRB_STATUS_ERROR);
     finish(a, srb, r);
 }
 
@@ -807,31 +956,16 @@ static void work_power(PANS_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
     enum ans_state s;
 
     ans_env_enter(&a->env);
-    s = ans_get_state(&a->core);
-    a->disk_present = false;
-    a->powered_down = true; /* no recovery starts it again */
-    if (s != ANS_OFF) {
-        ans_log("stop: bringing the controller down, it was %s", state_name(s));
-        ans_stop(&a->core);
-        fail_in_flight(a, "stop");
-    }
+    set_phase(a, ANS_PHASE_POWERED_DOWN); /* no recovery starts it again */
+    ans_log("stop: bringing the controller down, it was %s",
+            ans_state_name(ans_get_state(&a->core)));
+    ans_stop(&a->core);
+    fail_in_flight(a, "stop");
     copy_stats(a);
     s = ans_get_state(&a->core);
     ans_env_leave(&a->env);
-    ans_log("stop: controller %s", state_name(s));
-    set_phase(a, ANS_PHASE_STOPPED);
+    ans_log("stop: controller %s", ans_state_name(s));
     complete(a, srb, SRB_STATUS_SUCCESS);
-}
-
-/*
- * The write cache setting a MODE SELECT made goes to the core for the next start, which
- * sets it again when the controller cannot save it, as stornvme does (findings/0092).
- */
-static void config_write_cache(PANS_ADAPTER a)
-{
-    a->config.write_cache = !a->scsi_state.wce_set    ? ANS_WC_LEAVE
-                            : a->scsi_state.wce_on    ? ANS_WC_ON
-                                                      : ANS_WC_OFF;
 }
 
 /*
@@ -853,54 +987,42 @@ static void mark_failed(PANS_ADAPTER a, USHORT code, PWSTR what)
 /*
  * Returns whether the controller is up again. What was identified when the device started
  * stays, as in stornvme's resets; only a new firmware has the controller identified again
- * (0x140004cdc).
+ * (0x140004cdc). An adapter powered down or being stopped is only brought down.
  */
 static bool recover_controller(PANS_ADAPTER a, const char *why, enum ans_identify identify)
 {
     PSCSI_REQUEST_BLOCK resets;
-    enum ans_state s;
-    bool up, failed = false;
-    int r = ANS_ERR_STATE;
+    bool restart, up = false;
+    int r = ANS_OK;
 
     ans_log("recover: %s", why);
     ans_log_add(ANS_LC_RECOVERIES, 1);
-    set_phase(a, ANS_PHASE_RECOVERING);
     /* new requests wait in Storport meanwhile; resets still come */
     StorPortPause(a, RECOVERY_PAUSE_SECONDS);
 
     ans_env_enter(&a->env);
-    a->recovering = true;
-    a->disk_present = false;
-    s = ans_get_state(&a->core);
-    if (s != ANS_OFF) {
-        ans_log("recover: bringing the controller down, it was %s", state_name(s));
-        ans_stop(&a->core);
-    }
+    restart = a->phase != ANS_PHASE_POWERED_DOWN && a->phase != ANS_PHASE_PNP_STOPPING;
+    if (restart)
+        set_phase(a, ANS_PHASE_RECOVERING);
+    ans_log("recover: bringing the controller down, it was %s",
+            ans_state_name(ans_get_state(&a->core)));
+    ans_stop(&a->core);
     /* the controller does no more DMA: Windows sends these again */
     fail_in_flight(a, "recovery");
-    if (a->powered_down || a->pnp_stop) {
-        ans_log("recover: the adapter is %s: not started again",
-                a->powered_down ? "powered down" : "being stopped");
-    } else if (ans_can_start(&a->core)) {
-        config_write_cache(a);
-        a->config.identify = identify;
-        r = ans_start(&a->core, &a->env, &a->config);
-        ans_log_set(ANS_LC_START_RESULT, r);
-        failed = r != ANS_OK;
-    } else {
-        ans_log("recover: the controller cannot be started again in this boot (%s)",
-                state_name(ans_get_state(&a->core)));
-        failed = true;
+    /* a stop or removal may have come while the controller was brought down */
+    if (restart && a->phase == ANS_PHASE_RECOVERING) {
+        r = start_controller(a, identify);
+        up = r == ANS_OK;
     }
-    up = r == ANS_OK;
-    if (up) {
+    if (up && a->phase == ANS_PHASE_RECOVERING) {
         refresh_luns(a);
-        a->disk_present = true;
+        set_phase(a, ANS_PHASE_UP);
+    } else if (a->phase == ANS_PHASE_RECOVERING) {
+        set_phase(a, ANS_PHASE_STOPPED);
     }
     resets = a->resets;
     a->resets = NULL;
     a->recover = false;
-    a->recovering = false;
     copy_stats(a);
     ans_env_leave(&a->env);
 
@@ -911,12 +1033,11 @@ static bool recover_controller(PANS_ADAPTER a, const char *why, enum ans_identif
         complete(a, srb, up ? SRB_STATUS_SUCCESS : SRB_STATUS_ERROR);
     }
     StorPortResume(a);
-    if (!up)
-        ans_log_add(ANS_LC_RECOVERIES_FAILED, 1);
     ans_log("recover: %s", up ? "the controller is up again" : "the controller is down");
-    set_phase(a, up ? ANS_PHASE_UP : ANS_PHASE_STOPPED);
-    if (failed && !a->powered_down && !a->pnp_stop) /* neither gave it up on purpose */
+    if (r != ANS_OK) {
+        ans_log_add(ANS_LC_RECOVERIES_FAILED, 1);
         mark_failed(a, (USHORT)-r, L"Controller reset failed");
+    }
     return up;
 }
 
@@ -935,33 +1056,30 @@ VOID AnsWork(PVOID dev, PVOID context, PVOID worker)
         struct job j;
 
         StorPortSynchronizeAccess(a, sync_take_job, &j);
-        if (j.recover) {
+        if (j.kind == JOB_RECOVER) {
             recover_controller(a, "asked for (a reset, a timeout, a controller error)",
                                ANS_IDENTIFY_NONE);
             continue;
         }
-        if (!j.srb) {
-            StorPortSetEvent(a, &a->idle);
-            if (j.dropped) /* AnsResetBus() may have paused the adapter for it */
-                StorPortResume(a);
-            if (j.pnp) /* last: Storport goes on with the stop or removal after this */
-                complete(a, j.pnp, SRB_STATUS_SUCCESS);
-            return;
+        if (j.kind == JOB_REQUEST) {
+            switch (ext_of(j.srb)->job) {
+                case ANS_JOB_SCSI:
+                    work_scsi(a, j.srb);
+                    break;
+                case ANS_JOB_PROTOCOL:
+                    work_protocol(a, j.srb);
+                    break;
+                default: /* ANS_JOB_POWER: resets wait in a->resets, not in the queue */
+                    work_power(a, j.srb);
+                    break;
+            }
+            continue;
         }
-        switch (ext_of(j.srb)->job) {
-            case ANS_JOB_SCSI:
-                work_scsi(a, j.srb);
-                break;
-            case ANS_JOB_PROTOCOL:
-                work_protocol(a, j.srb);
-                break;
-            case ANS_JOB_POWER:
-                work_power(a, j.srb);
-                break;
-            default:
-                complete(a, j.srb, SRB_STATUS_ERROR);
-                break;
-        }
+        if (j.kind == JOB_DROPPED) /* AnsResetBus() may have paused the adapter for it */
+            StorPortResume(a);
+        if (j.srb) /* last: Storport goes on with the stop or removal after this */
+            complete(a, j.srb, SRB_STATUS_SUCCESS);
+        return;
     }
 }
 
@@ -972,17 +1090,13 @@ VOID AnsWork(PVOID dev, PVOID context, PVOID worker)
 static void io_done(void *ctx, uint16_t tag, int status)
 {
     PANS_ADAPTER a = ctx;
-    PSCSI_REQUEST_BLOCK srb = tag < ANS_IO_DEPTH ? a->tags[tag] : NULL;
+    PSCSI_REQUEST_BLOCK srb = a->tags[tag];
     uint8_t op;
 
-    if (!srb) {
-        ans_log("io: completion for tag %u, which has no request", tag);
-        return;
-    }
     a->tags[tag] = NULL;
     if (srb == ANS_TAG_WORKER) {
         ans_completion_read(&a->core, status, &a->worker_cqe);
-        a->worker_done = true;
+        a->worker_cmd = ANS_WCMD_DONE;
         a->dpc_wanted = true;
         if (!ans_nvme_ok(status))
             controller_fatal(a, "worker");
@@ -1001,9 +1115,9 @@ static void io_done(void *ctx, uint16_t tag, int status)
         complete(a, srb, SRB_STATUS_SUCCESS);
         return;
     }
-    if (a->recovering) {
+    if (a->phase == ANS_PHASE_RECOVERING) {
         /* aborted by the recovery's stop (queue deletion): Windows sends it again */
-        ans_log_add(ANS_LC_READS_ABORTED, 1);
+        ans_log_add(ANS_LC_IO_ABORTED, 1);
         complete(a, srb, SRB_STATUS_BUS_RESET);
         return;
     }
@@ -1049,10 +1163,6 @@ static int send_io(PANS_ADAPTER a, PSCSI_REQUEST_BLOCK srb, PSTOR_SCATTER_GATHER
         case ANS_SCSI_READ:
         case ANS_SCSI_WRITE: {
             struct ans_rw rw;
-            if (!sg || sg->NumberOfElements == 0 || sg->NumberOfElements > ANS_MAX_SEGMENTS) {
-                res = ANS_ERR_PRP;
-                break;
-            }
             for (ULONG i = 0; i < sg->NumberOfElements; i++) {
                 a->segs[i].addr = (uint64_t)sg->List[i].PhysicalAddress.QuadPart;
                 a->segs[i].len = sg->List[i].Length;
@@ -1070,17 +1180,29 @@ static int send_io(PANS_ADAPTER a, PSCSI_REQUEST_BLOCK srb, PSTOR_SCATTER_GATHER
         case ANS_SCSI_FLUSH:
             res = ans_flush(&a->core, (uint16_t)tag, nsid);
             break;
-        case ANS_SCSI_UNMAP:
+        default: /* ANS_SCSI_UNMAP: sync_start_scsi() took the others */
             res = ans_deallocate(&a->core, (uint16_t)tag, nsid, a->ranges, r->nranges);
-            break;
-        default:
-            res = ANS_ERR_INVALID;
             break;
     }
     if (res != ANS_OK)
         a->tags[tag] = NULL;
     /* on success the request may already be completed (another processor): not touched */
     return res;
+}
+
+/* The counter of the I/O commands of an action that went to the controller. */
+static enum ans_log_counter sent_counter(enum ans_scsi_action action)
+{
+    switch (action) {
+        case ANS_SCSI_READ:
+            return ANS_LC_READS_SENT;
+        case ANS_SCSI_WRITE:
+            return ANS_LC_WRITES_SENT;
+        case ANS_SCSI_FLUSH:
+            return ANS_LC_FLUSHES;
+        default: /* ANS_SCSI_UNMAP: the others send nothing */
+            return ANS_LC_DEALLOCATES;
+    }
 }
 
 static BOOLEAN sync_start_scsi(PVOID dev, PVOID context)
@@ -1095,15 +1217,12 @@ static BOOLEAN sync_start_scsi(PVOID dev, PVOID context)
     int res;
 
     st->to_worker = false;
-    if (a->pnp_stop) { /* a stop or removal has come: no longer ready (0x283c, 0x2868) */
-        no_device(a, srb);
+    if (a->phase == ANS_PHASE_RECOVERING) {
+        busy(a, srb);
         return TRUE;
     }
-    if (!a->disk_present) {
-        if (a->recovering)
-            busy(a, srb);
-        else
-            no_device(a, srb);
+    if (a->phase != ANS_PHASE_UP) { /* as stornvme after a stop or removal (0x283c, 0x2868) */
+        no_device(a, srb);
         return TRUE;
     }
     ns = ans_get_ns(&a->core, nsid);
@@ -1125,11 +1244,7 @@ static BOOLEAN sync_start_scsi(PVOID dev, PVOID context)
     res = send_io(a, srb, st->sg, r, nsid);
     if (res == ANS_OK) {
         /* r is not touched any more: the request may be completed already */
-        ans_log_add(action == ANS_SCSI_READ    ? ANS_LC_READS_SENT
-                    : action == ANS_SCSI_WRITE ? ANS_LC_WRITES_SENT
-                    : action == ANS_SCSI_FLUSH ? ANS_LC_FLUSHES
-                                               : ANS_LC_DEALLOCATES,
-                    1);
+        ans_log_add(sent_counter(action), 1);
         return TRUE;
     }
     if (res == ANS_ERR_BUSY) {
@@ -1137,15 +1252,18 @@ static BOOLEAN sync_start_scsi(PVOID dev, PVOID context)
         return TRUE;
     }
     after_core(a, "io");
-    if (a->recovering) {
+    if (a->phase == ANS_PHASE_RECOVERING) {
         busy(a, srb);
         return TRUE;
     }
-    ans_log_add(action == ANS_SCSI_WRITE ? ANS_LC_WRITES_REFUSED : ANS_LC_READS_REFUSED, 1);
+    ans_log_add(action == ANS_SCSI_READ    ? ANS_LC_READS_REFUSED
+                : action == ANS_SCSI_WRITE ? ANS_LC_WRITES_REFUSED
+                                           : ANS_LC_IO_REFUSED_OTHER,
+                1);
     if (log_quota(&g_logged_io, LOG_CAP_IO))
         ans_log("io: LUN %u opcode 0x%02x of %u blocks at %llu not sent (%d), controller %s",
                 srb->Lun, r->opcode, r->blocks, (unsigned long long)r->lba, res,
-                state_name(ans_get_state(&a->core)));
+                ans_state_name(ans_get_state(&a->core)));
     ans_scsi_plain_fail(r, SRB_STATUS_ERROR); /* no sense, as stornvme (0xace8) */
     finish(a, srb, r);
     return TRUE;
@@ -1176,15 +1294,12 @@ static BOOLEAN sync_start_protocol(PVOID dev, PVOID context)
     const struct ans_ns *ns;
 
     st->to_worker = false;
-    if (a->pnp_stop) {
-        complete(a, srb, SRB_STATUS_NO_DEVICE);
+    if (a->phase == ANS_PHASE_RECOVERING) {
+        busy(a, srb);
         return TRUE;
     }
-    if (!a->disk_present) {
-        if (a->recovering)
-            busy(a, srb);
-        else
-            complete(a, srb, SRB_STATUS_NO_DEVICE);
+    if (a->phase != ANS_PHASE_UP) {
+        complete(a, srb, SRB_STATUS_NO_DEVICE);
         return TRUE;
     }
     ns = ans_get_ns(&a->core, nsid);
@@ -1225,9 +1340,9 @@ static void execute_protocol(PANS_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
 
 /*
  * diskdump sends one request at a time and calls HwInterrupt every few microseconds until
- * it is completed (findings/0091 conclusion 2): INQUIRY, START STOP UNIT, READ CAPACITY,
- * the WRITEs, SYNCHRONIZE CACHE, then SRB_FUNCTION_SHUTDOWN. There is no lock and no
- * other processor; only the shutdown waits, polling.
+ * it is completed: INQUIRY, START STOP UNIT, READ CAPACITY, the WRITEs, SYNCHRONIZE CACHE,
+ * then SRB_FUNCTION_SHUTDOWN. There is no lock and no other processor; only the shutdown
+ * waits, polling.
  */
 static void dump_start_io(PANS_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
 {
@@ -1249,13 +1364,12 @@ static void dump_start_io(PANS_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
 
         case SRB_FUNCTION_SHUTDOWN:
             /* the end of the dump: stornvme brings the controller down here, in dump mode only */
-            if (a->disk_present) {
+            if (a->phase == ANS_PHASE_UP) {
                 ans_log("dump: shutdown: bringing the controller down");
-                a->disk_present = false;
+                set_phase(a, ANS_PHASE_STOPPED);
                 ans_stop(&a->core);
                 copy_stats(a);
-                ans_log("dump: controller %s", state_name(ans_get_state(&a->core)));
-                set_phase(a, ANS_PHASE_STOPPED);
+                ans_log("dump: controller %s", ans_state_name(ans_get_state(&a->core)));
             }
             complete(a, srb, SRB_STATUS_SUCCESS);
             break;
@@ -1274,19 +1388,17 @@ static void dump_start_io(PANS_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
 static BOOLEAN dump_interrupt(PANS_ADAPTER a)
 {
     uint32_t stray;
-    BOOLEAN handled;
+    uint32_t found;
 
-    if (!a->disk_present)
+    if (a->phase != ANS_PHASE_UP)
         return FALSE;
     stray = ans_get_stats(&a->core)->stray_completions;
-    handled = ans_isr(&a->core, io_done, a) ? TRUE : FALSE;
+    found = ans_isr(&a->core, io_done, a);
     ans_mbox_service(&a->core);
     if (ans_get_stats(&a->core)->stray_completions != stray)
         controller_fatal(a, "a completion nobody waits for");
-    if (a->disk_present && ans_get_state(&a->core) != ANS_READY)
-        dump_lost(a, "poll");
-    copy_stats(a);
-    return handled;
+    after_core(a, "poll");
+    return found ? TRUE : FALSE;
 }
 
 /* --------------------------------------------------------------------------------- */
@@ -1294,18 +1406,17 @@ static BOOLEAN dump_interrupt(PANS_ADAPTER a)
 
 /*
  * SRB_FUNCTION_PNP for a stop or removal. Storport waits for this request, with no time
- * limit, before it disconnects the interrupts (SiliconNT findings/0091, D3 report): it is
- * completed only once the worker is idle, so the worker never holds the interrupt lock
- * or the core when ScsiStopAdapter comes (findings/0092 conclusion 12). Returns TRUE when
- * it can be completed now.
+ * limit, before it disconnects the interrupts (findings/0091): it is completed only once
+ * the worker is idle, so the worker never holds the interrupt lock or the core when
+ * ScsiStopAdapter comes. Returns TRUE when it can be completed now.
  */
 static BOOLEAN sync_pnp(PVOID dev, PVOID context)
 {
     PANS_ADAPTER a = dev;
 
-    a->pnp_stop = true;
-    a->kick_worker = false;
-    ans_cancel_admin(&a->core); /* the worker's command gives up */
+    /* the worker's command, or one a recovery sends after its start, gives up */
+    ans_cancel_admin(&a->core);
+    set_phase(a, ANS_PHASE_PNP_STOPPING);
     if (!a->worker_queued)
         return TRUE;
     a->pnp_srb = context; /* the worker completes it when it has nothing more to do */
@@ -1316,7 +1427,7 @@ BOOLEAN AnsStartIo(PVOID dev, PSCSI_REQUEST_BLOCK srb)
 {
     PANS_ADAPTER a = dev;
 
-    if (a->dump) {
+    if (a->env.dump) {
         dump_start_io(a, srb);
         return TRUE;
     }
@@ -1370,7 +1481,7 @@ BOOLEAN AnsStartIo(PVOID dev, PSCSI_REQUEST_BLOCK srb)
                 /*
                  * Recorded only: ScsiStopAdapter comes next, at PASSIVE_LEVEL with the
                  * interrupts disconnected, and brings the controller down there
-                 * (findings/0091 conclusion 14).
+                 * (findings/0091).
                  */
                 ans_log("pnp: adapter %s", p->PnPAction == StorStopDevice ? "stop"
                                            : p->PnPAction == StorRemoveDevice
@@ -1393,49 +1504,38 @@ BOOLEAN AnsStartIo(PVOID dev, PSCSI_REQUEST_BLOCK srb)
 
 /*
  * Both lines come here, under one lock, and the routine cannot tell which fired
- * (findings/0071 conclusions 2, 3): the core looks at the mailbox and both completion
- * queues every time. What the core took tells which source had work (log.h).
+ * (findings/0071): the core looks at the mailbox and both completion queues every time.
+ * What the core found tells which source had work (log.h).
  */
 BOOLEAN AnsInterrupt(PVOID dev)
 {
     PANS_ADAPTER a = dev;
-    LONG mbox, done, dm, dc;
-    uint32_t stray;
-    BOOLEAN handled;
-    bool early, wanted;
+    uint32_t stray, found;
+    bool wanted;
 
-    if (a->dump)
+    if (a->env.dump)
         return dump_interrupt(a);
-    mbox = a->env.mbox_reads;
-    done = a->env.completions;
     stray = ans_get_stats(&a->core)->stray_completions;
-    handled = ans_isr(&a->core, io_done, a) ? TRUE : FALSE;
-    dm = a->env.mbox_reads - mbox;
-    dc = a->env.completions - done;
-    early = a->phase == ANS_PHASE_FOUND;
+    found = ans_isr(&a->core, io_done, a);
 
     if (ans_get_stats(&a->core)->stray_completions != stray) /* looked at here too (0xcc84) */
         controller_fatal(a, "a completion nobody waits for");
     wanted = a->dpc_wanted;
     a->dpc_wanted = false;
     ans_log_add(ANS_LC_ISR_CALLS, 1);
-    ans_log_add(ANS_LC_MBOX_MSGS, dm);
-    ans_log_add(ANS_LC_COMPLETIONS, dc);
-    if (dm)
+    if (found & ANS_ISR_MESSAGES)
         ans_log_add(ANS_LC_ISR_MBOX, 1);
-    if (dc)
+    if (found & ANS_ISR_COMPLETIONS)
         ans_log_add(ANS_LC_ISR_CQ, 1);
-    if (!dm && !dc)
+    if (!found)
         ans_log_add(ANS_LC_ISR_NONE, 1);
-    if (early) {
+    if (a->phase == ANS_PHASE_FOUND) {
         /* connected, not started: R38 saw one interrupt left over from before */
         ans_log_add(ANS_LC_EARLY_CALLS, 1);
-        if (dm)
-            ans_log_add(ANS_LC_EARLY_MBOX, 1);
-        else
-            ans_log_add(ANS_LC_EARLY_NONE, 1);
+        ans_log_add((found & ANS_ISR_MESSAGES) ? ANS_LC_EARLY_MBOX : ANS_LC_EARLY_NONE, 1);
         if (log_quota(&g_logged_early, LOG_CAP_EARLY))
-            ans_log("isr: interrupt before the start, %d mailbox messages thrown away", dm);
+            ans_log("isr: interrupt before the start, mailbox messages %s",
+                    (found & ANS_ISR_MESSAGES) ? "thrown away" : "none");
     }
     copy_stats(a);
 
@@ -1445,17 +1545,22 @@ BOOLEAN AnsInterrupt(PVOID dev)
      * anything came while the core is not ready or someone waits, or the worker's command
      * ended.
      */
-    if (handled && a->dpc_ready &&
-        (dm || wanted || a->env.waiting || ans_get_state(&a->core) != ANS_READY))
+    if (found && ((found & ANS_ISR_MESSAGES) || wanted || a->env.waiting ||
+                  ans_get_state(&a->core) != ANS_READY))
         StorPortIssueDpc(a, &a->dpc, NULL, NULL);
-    return handled;
+    return found ? TRUE : FALSE;
 }
 
-/* Only called for real message-signaled interrupts, which the device has none of. */
+/*
+ * Never called: the device has no message-signaled interrupts. Storport connects every
+ * line of the device, all to HwInterrupt, only when the miniport has this routine
+ * (findings/0071).
+ */
 BOOLEAN AnsMessageInterrupt(PVOID dev, ULONG message)
 {
+    UNREFERENCED_PARAMETER(dev);
     UNREFERENCED_PARAMETER(message);
-    return AnsInterrupt(dev);
+    return FALSE;
 }
 
 /* Under the interrupt lock: the coprocessor's messages, after every interrupt. */
@@ -1495,64 +1600,44 @@ BOOLEAN AnsResetBus(PVOID dev, ULONG path)
 
     ans_log_add(ANS_LC_RESETS, 1);
     ans_log("reset bus %u", path);
-    if (a->dump) {
+    if (a->env.dump) {
         /*
          * diskdump calls it once when it opens the disk, and after a request timed out:
-         * stornvme does nothing here in its crash dump mode (0x12e60), nor does this copy
-         * (findings/0093).
+         * stornvme does nothing here in its crash dump mode (findings/0092), nor does this
+         * copy.
          */
         return TRUE;
     }
     /*
      * BusResetHoldTime is 0 (fill_config()): Storport resumes the queues when this returns,
      * and the recovery is only queued. Nothing new reaches a hung controller meanwhile; the
-     * recovery resumes.
+     * recovery resumes. After a stop or removal came no recovery does.
      */
-    if (!a->pnp_stop) /* after it no recovery comes; it is set under the StartIo lock too */
+    if (a->phase != ANS_PHASE_PNP_STOPPING)
         StorPortPause(a, RECOVERY_PAUSE_SECONDS);
     if (StorPortSynchronizeAccess(a, sync_recover_wanted, NULL))
         queue_worker(a);
     return TRUE;
 }
 
-/*
- * Waits, at PASSIVE_LEVEL, until the worker has nothing to do (at most 30 s). It should
- * be idle already: SRB_FUNCTION_PNP was completed only once it was (sync_pnp()).
- */
-static void wait_worker_idle(PANS_ADAPTER a)
-{
-    LARGE_INTEGER t;
-
-    for (ULONG i = 0; i < 300 && a->worker_queued; i++) {
-        t.QuadPart = -100 * 10000; /* 100 ms */
-        StorPortWaitForSingleObject(a, &a->idle, FALSE, &t);
-    }
-    if (a->worker_queued)
-        ans_log("stop: the worker is still busy after 30 s, going on anyway");
-}
-
 static void withdraw_handoff(PANS_ADAPTER a);
 
 /*
  * ScsiStopAdapter on a stop or removal: PASSIVE_LEVEL, the interrupts disconnected, so
- * the interrupt lock takes nothing and no DPC runs (Storport has flushed them). The
- * controller is brought down the normal way, polling, and everything is given back, so it
- * can be started again (findings/0091 conclusion 14).
+ * the interrupt lock takes nothing and no DPC runs, and the worker is idle: Storport
+ * waited for SRB_FUNCTION_PNP (sync_pnp()). The controller is brought down the normal
+ * way, polling, and everything is given back, so it can be started again (findings/0091).
  */
 static void stop_for_pnp(PANS_ADAPTER a)
 {
     enum ans_state s;
 
-    wait_worker_idle(a);
-    /* after a removal this memory goes back: the dump copy must not take it (findings/0093) */
+    /* after a removal this memory goes back: the dump copy must not take it (findings/0091) */
     withdraw_handoff(a);
     ans_env_enter(&a->env);
-    a->disk_present = false;
-    s = ans_get_state(&a->core);
-    if (s != ANS_OFF) {
-        ans_log("stop: bringing the controller down (polling), it was %s", state_name(s));
-        ans_stop(&a->core);
-    }
+    ans_log("stop: bringing the controller down (polling), it was %s",
+            ans_state_name(ans_get_state(&a->core)));
+    ans_stop(&a->core);
     fail_in_flight(a, "stop");
     /* resets that waited: the controller is down and what was in flight is completed */
     while (a->resets) {
@@ -1560,31 +1645,18 @@ static void stop_for_pnp(PANS_ADAPTER a)
         a->resets = ext_of(srb)->next;
         complete(a, srb, SRB_STATUS_SUCCESS);
     }
-    while (a->queue_head) {
-        PSCSI_REQUEST_BLOCK srb = a->queue_head;
-        a->queue_head = ext_of(srb)->next;
-        complete(a, srb, SRB_STATUS_BUS_RESET);
-    }
-    a->queue_tail = NULL;
     a->recover = false;
-    a->recovering = false;
-    a->kick_worker = false;
-    a->worker_queued = false;
     copy_stats(a);
     s = ans_get_state(&a->core);
     ans_env_leave(&a->env);
-    ans_log("stop: controller %s", state_name(s));
+    ans_log("stop: controller %s", ans_state_name(s));
 
-    if (a->bounce) {
-        StorPortFreeDmaMemory(a, (PVOID)a->bounce, ANS_BOUNCE_BYTES, MmNonCached, a->bounce_pa);
-        a->bounce = NULL;
-    }
-    if (a->worker) {
-        StorPortFreeWorker(a, a->worker);
-        a->worker = NULL;
-    }
-    a->pnp_stop = false;
+    StorPortFreeDmaMemory(a, (PVOID)a->bounce, ANS_BOUNCE_BYTES, MmNonCached, a->bounce_pa);
+    a->bounce = NULL;
+    StorPortFreeWorker(a, a->worker);
+    a->worker = NULL;
     set_phase(a, ANS_PHASE_STOPPED);
+    ans_log_release(a);
 }
 
 /* The serial number as a "field replaceable unit" identifier (0x1b28, 0x31f8). */
@@ -1592,7 +1664,7 @@ static bool fru_id(PANS_ADAPTER a, PVOID parameters)
 {
     PSTOR_FRU_ID_DESCRIPTION d = parameters;
 
-    if (!d || d->Size < sizeof(STOR_FRU_ID_DESCRIPTION) || !a->ctrl.info)
+    if (d->Size < sizeof(STOR_FRU_ID_DESCRIPTION) || !a->ctrl.info)
         return false;
     RtlZeroMemory(d, sizeof(*d));
     d->Version = STOR_FRU_ID_DESCRIPTION_STRUCTURE_VERSION_1;
@@ -1602,20 +1674,51 @@ static bool fru_id(PANS_ADAPTER a, PVOID parameters)
     return true;
 }
 
+static ULONG eval_dsd(PANS_ADAPTER a, PVOID *out, PULONG got);
+
+/*
+ * Before HwFindAdapter, PASSIVE_LEVEL, no lock: _DSD names the two lines the miniport uses,
+ * and the requirements list keeps only those. Storport hands the list over to be changed
+ * in place and takes whatever comes back. When _DSD cannot be read, no line is kept: none
+ * of the lines that stay high can then be connected, and HwFindAdapter refuses the adapter.
+ */
+static void filter_resources(PANS_ADAPTER a, PSTOR_FILTER_RESOURCE_REQUIREMENTS f)
+{
+    struct ans_res_result res;
+    struct ans_dsd dsd;
+    PVOID out = NULL;
+    ULONG got = 0;
+    enum ans_dsd_result r = ANS_DSD_BAD_BUFFER;
+
+    if (eval_dsd(a, &out, &got) == SP_RETURN_FOUND) {
+        r = ans_dsd_parse(out, got, &dsd);
+        StorPortFreePool(a, out);
+    }
+    if (r != ANS_DSD_OK) {
+        ans_log("resources: _DSD not understood (%d): no interrupt kept", r);
+        ans_res_filter(f->IoResourceRequirementsList, NULL, 0, &res);
+    } else {
+        ans_res_filter(f->IoResourceRequirementsList, dsd.line, ANS_LINE_COUNT, &res);
+    }
+    ans_log("resources: %u lists, %u interrupts kept, %u left to other drivers", res.lists,
+            res.kept, res.removed);
+}
+
 SCSI_ADAPTER_CONTROL_STATUS
 AnsAdapterControl(PVOID dev, SCSI_ADAPTER_CONTROL_TYPE type, PVOID parameters)
 {
     PANS_ADAPTER a = dev;
 
-    /* diskdump never calls it (findings/0091 conclusion 8); the stop paths are not for a dump */
-    if (a && a->dump && type != ScsiQuerySupportedControlTypes)
+    /* diskdump never calls it (findings/0093); the stop paths are not for a dump */
+    if (a->env.dump && type != ScsiQuerySupportedControlTypes)
         return ScsiAdapterControlUnsuccessful;
     switch (type) {
         case ScsiQuerySupportedControlTypes: {
             /*
              * Asked once, also before HwFindAdapter (STOR_FEATURE_ADAPTER_CONTROL_PRE_
-             * FINDADAPTER), and kept: every type this driver answers is listed here.
-             * No ScsiRestartAdapter, no ScsiAdapterPower (findings/0071 conclusion 26).
+             * FINDADAPTER), and kept: every type this driver answers is listed here. No
+             * ScsiRestartAdapter, no ScsiAdapterPower: Storport uses neither without
+             * runtime power management (findings/0091).
              */
             PSCSI_SUPPORTED_CONTROL_TYPE_LIST list = parameters;
 
@@ -1633,41 +1736,20 @@ AnsAdapterControl(PVOID dev, SCSI_ADAPTER_CONTROL_TYPE type, PVOID parameters)
                 list->SupportedTypeList[ScsiAdapterQueryFruId] = TRUE;
             return ScsiAdapterControlSuccess;
         }
-        case ScsiAdapterFilterResourceRequirements: {
-            /* PASSIVE_LEVEL, no lock, before HwFindAdapter: only the list is touched */
-            PSTOR_FILTER_RESOURCE_REQUIREMENTS f = parameters;
-            struct ans_res_result res;
-
-            if (!f || !f->IoResourceRequirementsList ||
-                !ans_res_filter(f->IoResourceRequirementsList,
-                                f->IoResourceRequirementsList->ListSize, ANS_RES_KEEP_INTERRUPTS,
-                                &res)) {
-                ans_log("resources: the requirements list could not be read; left as it is");
-                return ScsiAdapterControlUnsuccessful;
-            }
-            ans_log("resources: %u lists, %u interrupts kept, %u left to other drivers",
-                    res.lists, res.kept, res.removed);
+        case ScsiAdapterFilterResourceRequirements:
+            filter_resources(a, parameters);
             return ScsiAdapterControlSuccess;
-        }
         case ScsiStopAdapter:
-            if (a->pnp_stop) {
+            if (a->phase == ANS_PHASE_PNP_STOPPING) {
                 stop_for_pnp(a);
                 return ScsiAdapterControlSuccess;
             }
             /*
-             * The D3 path: DIRQL, the interrupt lock held. The worker has brought the
-             * controller down already; if not, stop its DMA now.
+             * The D3 path: DIRQL, the interrupt lock held. SRB_FUNCTION_POWER has brought
+             * the controller down already (work_power()); nothing is touched here.
              */
-            if (ans_get_state(&a->core) != ANS_OFF) {
-                ans_log("stop: ScsiStopAdapter, controller %s: stopping it now",
-                        state_name(ans_get_state(&a->core)));
-                ans_halt(&a->core);
-                set_phase(a, ANS_PHASE_STOPPED);
-            }
-            a->disk_present = false;
-            a->powered_down = true;
-            fail_in_flight(a, "ScsiStopAdapter");
-            copy_stats(a);
+            ans_log("stop: ScsiStopAdapter after D3, controller %s",
+                    ans_state_name(ans_get_state(&a->core)));
             return ScsiAdapterControlSuccess;
         case ScsiAdapterSystemPowerHints: /* kept for the idle timeouts, which there are none of */
             return ScsiAdapterControlSuccess;
@@ -1675,7 +1757,7 @@ AnsAdapterControl(PVOID dev, SCSI_ADAPTER_CONTROL_TYPE type, PVOID parameters)
             static const char hex[] = "0123456789ABCDEF";
             PSTOR_SERIAL_NUMBER n = parameters;
 
-            if (!n || n->Version != 1 || !a->ctrl.info)
+            if (n->Version != 1 || !a->ctrl.info)
                 return ScsiAdapterControlUnsuccessful;
             n->Unicode = FALSE;
             for (ULONG i = 0; i < 20; i++)
@@ -1696,7 +1778,7 @@ AnsAdapterControl(PVOID dev, SCSI_ADAPTER_CONTROL_TYPE type, PVOID parameters)
 
 /*
  * Unit controls: the full model number and firmware revision, the serial number as the
- * replaceable unit's, and the ones stornvme answers without doing anything (findings/0092).
+ * replaceable unit's, and the ones stornvme answers without doing anything.
  */
 static BOOLEAN sync_rich(PVOID dev, PVOID context)
 {
@@ -1707,7 +1789,7 @@ static BOOLEAN sync_rich(PVOID dev, PVOID context)
               d->Size >= sizeof(STOR_RICH_DEVICE_DESCRIPTION_V2);
     ULONG i, n = 0;
 
-    if (!a->disk_present)
+    if (a->phase != ANS_PHASE_UP)
         return FALSE;
     /* the vendor is never written (0x30c0); no namespace name is asked of the controller */
     RtlZeroMemory(d->VendorId, sizeof(d->VendorId));
@@ -1758,7 +1840,7 @@ AnsUnitControl(PVOID dev, SCSI_UNIT_CONTROL_TYPE type, PVOID parameters)
         case ScsiUnitRichDescription: {
             PSTOR_RICH_DEVICE_DESCRIPTION d = parameters;
 
-            if (!d || d->Size < sizeof(STOR_RICH_DEVICE_DESCRIPTION))
+            if (d->Size < sizeof(STOR_RICH_DEVICE_DESCRIPTION))
                 return ScsiUnitControlUnsuccessful;
             return StorPortSynchronizeAccess(dev, sync_rich, d) ? ScsiUnitControlSuccess
                                                                 : ScsiUnitControlUnsuccessful;
@@ -1769,16 +1851,14 @@ AnsUnitControl(PVOID dev, SCSI_UNIT_CONTROL_TYPE type, PVOID parameters)
         case ScsiUnitStart: { /* a LUN that has a namespace */
             PSTOR_ADDR_BTL8 addr = parameters;
 
-            return addr && ans_get_ns(&a->core, (uint32_t)addr->Lun + 1)
-                       ? ScsiUnitControlSuccess
-                       : ScsiUnitControlUnsuccessful;
+            return ans_get_ns(&a->core, (uint32_t)addr->Lun + 1) ? ScsiUnitControlSuccess
+                                                                  : ScsiUnitControlUnsuccessful;
         }
         case ScsiUnitRemove: /* REPORT LUNS leaves it out until the device is started again */
         case ScsiUnitSurpriseRemoval: { /* PASSIVE_LEVEL, maybe after ScsiStopAdapter: no lock */
             PSTOR_ADDR_BTL8 addr = parameters;
 
-            if (addr && addr->Lun < ANS_MAX_LUNS)
-                a->scsi_state.hidden[addr->Lun / 8] |= (uint8_t)(1u << (addr->Lun % 8));
+            a->scsi_state.hidden[addr->Lun / 8] |= (uint8_t)(1u << (addr->Lun % 8));
             return ScsiUnitControlSuccess;
         }
         case ScsiUnitQueryFruId:
@@ -1788,34 +1868,10 @@ AnsUnitControl(PVOID dev, SCSI_UNIT_CONTROL_TYPE type, PVOID parameters)
     }
 }
 
-/* The worker's buffer: physically contiguous, not cached, as all memory for the device. */
-static bool alloc_bounce(PANS_ADAPTER a)
-{
-    PHYSICAL_ADDRESS low, high, boundary, pa;
-    PVOID va = NULL;
-    ULONG status;
-
-    if (a->bounce)
-        return true;
-    low.QuadPart = 0;
-    high.QuadPart = -1;
-    boundary.QuadPart = 0;
-    pa.QuadPart = 0;
-    status = StorPortAllocateDmaMemory(a, ANS_BOUNCE_BYTES, low, high, boundary, MmNonCached,
-                                       MM_ANY_NODE_OK, &va, &pa);
-    if (status != STOR_STATUS_SUCCESS || !va || (pa.QuadPart & 0xfff)) {
-        ans_log("start: no memory for the worker's buffer (0x%x)", status);
-        return false;
-    }
-    a->bounce = va;
-    a->bounce_pa = pa;
-    return true;
-}
-
 /*
  * PASSIVE_LEVEL, after the interrupts are connected and enabled: the start
- * (findings/0071 conclusion 4), on every start of the device. Returning FALSE fails the
- * device's start; ans_start() itself tries again when nobody answered.
+ * (findings/0071). A start that fails is not tried again, as stornvme's is not: the device
+ * is marked failed and its start fails (findings/0092).
  */
 BOOLEAN AnsPassiveInitialize(PVOID dev)
 {
@@ -1826,58 +1882,38 @@ BOOLEAN AnsPassiveInitialize(PVOID dev)
     set_phase(a, ANS_PHASE_STARTING);
     ans_log("start: bringing the controller up (sart-version %u, nvme-secure-bar %s)",
             a->config.sart_version, a->config.ioq_registers ? "yes" : "no");
-    if (!alloc_bounce(a)) {
-        set_phase(a, ANS_PHASE_START_FAILED);
-        mark_failed(a, (USHORT)-ANS_ERR_NOMEM, L"Controller start failed");
-        return FALSE;
-    }
-
-    config_write_cache(a);
-    a->config.identify = ANS_IDENTIFY_ALL;
     ans_env_enter(&a->env);
-    r = ans_start(&a->core, &a->env, &a->config);
-    s = ans_get_state(&a->core);
+    r = start_controller(a, ANS_IDENTIFY_ALL);
     if (r == ANS_OK) {
         refresh_luns(a);
-        a->disk_present = true;
+        set_phase(a, ANS_PHASE_UP);
     }
     copy_stats(a);
+    s = ans_get_state(&a->core);
     ans_env_leave(&a->env);
-    ans_log_set(ANS_LC_START_RESULT, r);
 
     if (r != ANS_OK) {
-        ans_log("start: failed (%d), controller %s: the device does not start", r, state_name(s));
+        ans_log("start: failed (%d), controller %s: the device does not start", r,
+                ans_state_name(s));
         set_phase(a, ANS_PHASE_START_FAILED);
-        if (!a->powered_down && !a->pnp_stop)
-            mark_failed(a, (USHORT)-r, L"Controller start failed");
+        mark_failed(a, (USHORT)-r, L"Controller start failed");
         return FALSE;
     }
     ans_log("start: disk of %llu blocks of %u bytes (%llu MB), %u namespaces",
             (unsigned long long)a->ctrl.info->blocks, a->ctrl.info->block_size,
             (unsigned long long)(a->ctrl.info->blocks * a->ctrl.info->block_size / 1000000ull),
             a->ctrl.nluns);
-    set_phase(a, ANS_PHASE_UP);
     return TRUE;
 }
 
-/* DIRQL, interrupt lock held: nothing here touches the controller (conclusion 4). */
+/* DIRQL, interrupt lock held: nothing here touches the controller (findings/0071). */
 BOOLEAN AnsInitialize(PVOID dev)
 {
     PANS_ADAPTER a = dev;
 
-    if (a->dump) /* the controller came up in HwFindAdapter already */
-        return a->disk_present ? TRUE : FALSE;
-    if (!a->dpc_ready) { /* once: a second HwInitialize could find it queued */
-        StorPortInitializeDpc(a, &a->dpc, AnsDpc);
-        a->dpc_ready = true;
-    }
-    if (!a->found)
-        return FALSE;
-    if (a->phase != ANS_PHASE_FOUND) {
-        /* back to D0 after D3: not supported; the controller stays down (c. 26) */
-        ans_log("init: called again without a new start; no start");
-        return TRUE;
-    }
+    if (a->env.dump) /* the controller came up in HwFindAdapter already */
+        return a->phase == ANS_PHASE_UP ? TRUE : FALSE;
+    StorPortInitializeDpc(a, &a->dpc, AnsDpc);
     if (!StorPortEnablePassiveInitialization(a, AnsPassiveInitialize)) {
         ans_log("init: StorPortEnablePassiveInitialization failed");
         return FALSE;
@@ -1897,18 +1933,18 @@ static bool dump_argument(const char *s)
 }
 
 /*
- * Evaluates _DSD into memory as large as it needs. Storport answers STOR_STATUS_BUFFER_TOO_
- * SMALL, with no bytes returned, for both of ACPI's "too small" statuses (RaidSyncAcpiEval
- * Method 0x14007ccb8, RaidNtStatusToStorStatus 0x14001d288); ACPI then has said in the
- * header how much it needs. The caller gives the memory back.
+ * Evaluates _DSD into pool memory as large as it needs; the caller gives it back.
+ * Storport answers STOR_STATUS_BUFFER_TOO_SMALL, with no bytes returned, for both of ACPI's
+ * "too small" statuses (RaidSyncAcpiEvalMethod 0x14007ccb8, RaidNtStatusToStorStatus
+ * 0x14001d288); ACPI then has said in the header how much it needs.
  */
 static ULONG eval_dsd(PANS_ADAPTER a, PVOID *out, PULONG got)
 {
     ULONG size = ANS_DSD_FIRST_SIZE;
     /*
      * ACPI_EVAL_INPUT_BUFFER_V1. StorPortInvokeAcpiMethod hands the input buffer to ACPI
-     * as it is and does not use its MethodName argument (StorPortpInvokeAcpiMethod,
-     * findings/0073): the name must be in here.
+     * as it is and does not use its MethodName argument (findings/0071): the name must be
+     * in here.
      */
     ULONG in[2];
 
@@ -1919,8 +1955,8 @@ static ULONG eval_dsd(PANS_ADAPTER a, PVOID *out, PULONG got)
         ULONG returned = 0, next = 0;
         ULONG status = StorPortAllocatePool(a, size, ANS_POOL_TAG, &buf);
 
-        if (status != STOR_STATUS_SUCCESS || !buf) {
-            ans_log("find: no memory for %u bytes of _DSD (0x%x)", size, status);
+        if (status != STOR_STATUS_SUCCESS) {
+            ans_log("dsd: no memory for %u bytes of _DSD (0x%x)", size, status);
             return SP_RETURN_ERROR;
         }
         RtlZeroMemory(buf, size);
@@ -1928,26 +1964,25 @@ static ULONG eval_dsd(PANS_ADAPTER a, PVOID *out, PULONG got)
                                           &returned);
         if (status == STOR_STATUS_SUCCESS) {
             *out = buf;
-            *got = returned < size ? returned : size;
+            *got = returned;
             return SP_RETURN_FOUND;
         }
         if (status == STOR_STATUS_BUFFER_TOO_SMALL)
-            next = ans_dsd_next_size(buf, size);
+            next = ans_dsd_next_size(buf);
         StorPortFreePool(a, buf);
         if (!next) {
-            ans_log("find: evaluating _DSD failed (0x%x, %u bytes given, at most %u)", status,
+            ans_log("dsd: evaluating _DSD failed (0x%x, %u bytes given, at most %u)", status,
                     size, ANS_DSD_MAX_SIZE);
             return SP_RETURN_BAD_CONFIG;
         }
-        ans_log("find: _DSD needs more than %u bytes: trying %u", size, next);
+        ans_log("dsd: _DSD needs more than %u bytes: trying %u", size, next);
         size = next;
     }
 }
 
-/* Reads _DSD (findings/0062 conclusion 2, findings/0071 conclusion 32). */
-static ULONG read_dsd(PANS_ADAPTER a)
+/* Reads _DSD (findings/0071, findings/0073). */
+static ULONG read_dsd(PANS_ADAPTER a, struct ans_dsd *dsd)
 {
-    struct ans_dsd dsd;
     PVOID out = NULL;
     ULONG got = 0;
     ULONG status;
@@ -1956,46 +1991,34 @@ static ULONG read_dsd(PANS_ADAPTER a)
     status = eval_dsd(a, &out, &got);
     if (status != SP_RETURN_FOUND)
         return status;
-    r = ans_dsd_parse(out, got, &dsd);
+    r = ans_dsd_parse(out, got, dsd);
     StorPortFreePool(a, out);
     if (r != ANS_DSD_OK) {
         ans_log("find: _DSD (%u bytes) not understood (%d)", got, r);
         return SP_RETURN_BAD_CONFIG;
     }
-    if (!dsd.has_sart_version ||
-        (dsd.sart_version != 0 && dsd.sart_version != 2 && dsd.sart_version != 3 &&
-         dsd.sart_version != 4)) {
-        ans_log("find: _DSD has no usable sart-version (%s %llu): not guessing one",
-                dsd.has_sart_version ? "value" : "missing",
-                (unsigned long long)dsd.sart_version);
-        return SP_RETURN_BAD_CONFIG;
-    }
-    a->config.sart_version = (uint32_t)dsd.sart_version;
-    a->config.ioq_registers = dsd.has_secure_bar && dsd.secure_bar != 0;
+    a->config.sart_version = dsd->sart_version;
+    a->config.ioq_registers = dsd->secure_bar;
     ans_log("find: _DSD of %u bytes: sart-version %u, nvme-secure-bar %s", got,
-            a->config.sart_version,
-            dsd.has_secure_bar ? (a->config.ioq_registers ? "1" : "0") : "absent");
+            a->config.sart_version, a->config.ioq_registers ? "yes" : "no");
     return SP_RETURN_FOUND;
 }
 
-/*
- * The first four memory ranges of _CRS, by position (findings/0062 conclusion 2); the
- * node may list more of the controller's ranges after them, which this driver does not use.
- */
-static ULONG map_ranges(PANS_ADAPTER a, PPORT_CONFIGURATION_INFORMATION config)
+/* The four ranges the core uses, by the places _DSD gives their names (dsd.h). */
+static ULONG map_ranges(PANS_ADAPTER a, PPORT_CONFIGURATION_INFORMATION config,
+                        const struct ans_dsd *dsd)
 {
-    if (config->NumberOfAccessRanges < ANS_RGN_COUNT) {
-        ans_log("find: %u memory ranges, %u wanted", config->NumberOfAccessRanges, ANS_RGN_COUNT);
-        return SP_RETURN_BAD_CONFIG;
-    }
     for (ULONG i = 0; i < ANS_RGN_COUNT; i++) {
-        PACCESS_RANGE range = &(*config->AccessRanges)[i];
+        ULONG at = dsd->range[i];
+        PACCESS_RANGE range;
         PVOID base;
 
-        if (!range->RangeInMemory || range->RangeLength == 0) {
-            ans_log("find: range %u is not memory", i);
+        if (at >= config->NumberOfAccessRanges) {
+            ans_log("find: range %u is entry %u of the node, Storport gave %u", i, at,
+                    config->NumberOfAccessRanges);
             return SP_RETURN_BAD_CONFIG;
         }
+        range = &(*config->AccessRanges)[at];
         base = StorPortGetDeviceBase(a, config->AdapterInterfaceType, config->SystemIoBusNumber,
                                      range->RangeStart, range->RangeLength, FALSE);
         if (!base) {
@@ -2004,14 +2027,13 @@ static ULONG map_ranges(PANS_ADAPTER a, PPORT_CONFIGURATION_INFORMATION config)
             return SP_RETURN_ERROR;
         }
         a->env.base[i] = base;
-        a->env.length[i] = range->RangeLength;
-        ans_log("find: range %u: %016llx, 0x%x bytes", i,
+        ans_log("find: range %u: entry %u, %016llx, 0x%x bytes", i, at,
                 (unsigned long long)range->RangeStart.QuadPart, range->RangeLength);
     }
     return SP_RETURN_FOUND;
 }
 
-/* findings/0071 conclusion 8, findings/0092 */
+/* findings/0071, findings/0092 */
 static void fill_config(PPORT_CONFIGURATION_INFORMATION config)
 {
     config->VirtualDevice = FALSE;
@@ -2025,9 +2047,9 @@ static void fill_config(PPORT_CONFIGURATION_INFORMATION config)
     config->BusResetHoldTime = 0; /* as stornvme; AnsResetBus() pauses itself */
     /*
      * stornvme's bits (0x127bc) but bit 31, which has no effect without a registry value that
-     * makes Storport forward I/O past the miniport's SRBs (findings/0092): among them the one
-     * that has Storport send temperature queries here, and START STOP UNIT at a shutdown.
-     * Storport's own default (bit 3, DMA version 3) stays.
+     * makes Storport forward I/O past the miniport's SRBs: among them the one that has
+     * Storport send temperature queries here, and START STOP UNIT at a shutdown. Storport's
+     * own default (bit 3, DMA version 3) stays.
      */
     config->FeatureSupport |= STOR_ADAPTER_FEATURE_DEVICE_TELEMETRY |
                               STOR_ADAPTER_FEATURE_STOP_UNIT_DURING_POWER_DOWN |
@@ -2049,6 +2071,10 @@ static void fill_config(PPORT_CONFIGURATION_INFORMATION config)
 
 static ULONG refuse(PANS_ADAPTER a, ULONG r)
 {
+    if (a->bounce) {
+        StorPortFreeDmaMemory(a, (PVOID)a->bounce, ANS_BOUNCE_BYTES, MmNonCached, a->bounce_pa);
+        a->bounce = NULL;
+    }
     if (a->worker) {
         StorPortFreeWorker(a, a->worker);
         a->worker = NULL;
@@ -2063,17 +2089,27 @@ static ULONG refuse(PANS_ADAPTER a, ULONG r)
  * Storport asks about the others by itself. stornvme declares more (0x12414): its internal
  * data, the early dump, soft restarts.
  */
-static void set_features(PVOID dev)
+static ULONG set_features(PVOID dev)
 {
     BOOLEAN features[StorportFeatureMax];
-    ULONG r;
 
     RtlZeroMemory(features, sizeof(features));
     features[StorportFeatureFruIdUnitControl] = TRUE;
     features[StorportFeatureFruIdAdapterControl] = TRUE;
-    r = StorPortSetFeatureList(dev, StorportFeatureMax, features);
-    if (r != STOR_STATUS_SUCCESS)
-        ans_log("find: StorPortSetFeatureList failed (0x%x)", r);
+    return StorPortSetFeatureList(dev, StorportFeatureMax, features);
+}
+
+/* The buffer for the data of the worker's and the start's commands: contiguous, not cached. */
+static ULONG alloc_bounce(PANS_ADAPTER a)
+{
+    PHYSICAL_ADDRESS low, high, boundary;
+
+    low.QuadPart = 0;
+    high.QuadPart = -1;
+    boundary.QuadPart = 0;
+    a->bounce_pa.QuadPart = 0;
+    return StorPortAllocateDmaMemory(a, ANS_BOUNCE_BYTES, low, high, boundary, MmNonCached,
+                                     MM_ANY_NODE_OK, (PVOID *)&a->bounce, &a->bounce_pa);
 }
 
 /* --------------------------------------------------------------------------------- */
@@ -2096,9 +2132,9 @@ static void withdraw_handoff(PANS_ADAPTER a)
 }
 
 /*
- * For the crash dump's copy: where the core and the registers are, and what _DSD said.
- * Storport copies the pointer when it builds the dump stack, and clears the configuration
- * at every start of the device: set at every HwFindAdapter (findings/0091 conclusion 3).
+ * For the crash dump's copy: where the core, the registers and the bounce buffer are, and
+ * what _DSD said. Storport copies the pointer when it builds the dump stack, and clears the
+ * configuration at every start of the device: set at every HwFindAdapter (findings/0093).
  */
 static void fill_handoff(PANS_ADAPTER a, PPORT_CONFIGURATION_INFORMATION config)
 {
@@ -2106,39 +2142,27 @@ static void fill_handoff(PANS_ADAPTER a, PPORT_CONFIGURATION_INFORMATION config)
     ULONG i;
 
     withdraw_handoff(a);
-    h->version = ANS_HANDOFF_VERSION;
-    h->size = sizeof(*h);
-    h->core_size = sizeof(struct ans_core);
-    h->adapter_size = sizeof(ANS_ADAPTER);
     for (i = 0; i < ANS_HANDOFF_BUILD; i++)
         h->build[i] = i < sizeof(HANDOFF_BUILD) ? HANDOFF_BUILD[i] : '\0';
     h->core = &a->core;
-    for (i = 0; i < ANS_RGN_COUNT; i++) {
+    for (i = 0; i < ANS_RGN_COUNT; i++)
         h->base[i] = a->env.base[i];
-        h->length[i] = a->env.length[i];
-    }
+    h->bounce = a->bounce;
+    h->bounce_pa = a->bounce_pa;
     h->sart_version = a->config.sart_version;
     h->ioq_registers = a->config.ioq_registers;
     WriteULongRelease(&h->magic, ANS_HANDOFF_MAGIC);
     config->MiniportDumpData = h;
 }
 
-/* Left whole by a copy of this very build (findings/0091 conclusion 5, findings/0093). */
+/* Left whole by a copy of this very build (findings/0093). */
 static bool handoff_ok(const struct ans_handoff *h)
 {
-    ULONG magic, i;
+    ULONG magic = ReadULongAcquire(&h->magic); /* before any other field: withdraw_handoff() */
+    ULONG i;
 
-    if (!h) {
-        ans_log("dump: the driver left nothing for its dump copy");
-        return false;
-    }
-    magic = ReadULongAcquire(&h->magic); /* before any other field: see withdraw_handoff() */
-    if (magic != ANS_HANDOFF_MAGIC || h->version != ANS_HANDOFF_VERSION ||
-        h->size != sizeof(*h) || h->core_size != sizeof(struct ans_core) ||
-        h->adapter_size != sizeof(ANS_ADAPTER) || !h->core) {
-        ans_log("dump: what the driver left (%08x, version %u, sizes %u %u %u) is not this "
-                "build's",
-                magic, h->version, h->size, h->core_size, h->adapter_size);
+    if (magic != ANS_HANDOFF_MAGIC) {
+        ans_log("dump: the driver withdrew what it left (%08x)", magic);
         return false;
     }
     for (i = 0; i < sizeof(HANDOFF_BUILD); i++)
@@ -2155,46 +2179,20 @@ static bool handoff_ok(const struct ans_handoff *h)
 }
 
 /*
- * The disks as the normal copy showed them to Windows: the block numbers diskdump writes to
- * are theirs (findings/0091 conclusion 16).
- */
-static bool same_disks(PANS_ADAPTER a, const struct ans_core *was)
-{
-    const struct ans_info *now = ans_get_info(&a->core);
-    const struct ans_info *before = ans_get_info(was);
-
-    if (now->nn != before->nn) {
-        ans_log("dump: %u namespaces, %u before", now->nn, before->nn);
-        return false;
-    }
-    for (uint32_t nsid = 1; nsid <= now->nn && nsid <= ANS_MAX_LUNS; nsid++) {
-        const struct ans_ns *n = ans_get_ns(&a->core, nsid);
-        const struct ans_ns *b = ans_get_ns(was, nsid);
-
-        if (!n != !b || (n && (n->blocks != b->blocks || n->block_size != b->block_size))) {
-            ans_log("dump: namespace %u is not as it was", nsid);
-            return false;
-        }
-    }
-    return true;
-}
-
-/*
  * HwFindAdapter of the crash dump's copy, called at the crash on one processor with
- * interrupts off (findings/0091 conclusion 2). The controller is brought down the normal way
- * (queues deleted, NVMe shutdown, CC.EN off, the coprocessor asleep, RUN off, the reset)
- * from wherever the normal copy left it, and up again with what stornvme sends in its crash
- * dump mode, in the normal copy's memory, all polling (findings/0091 conclusion 16 and the
- * user's decision of 2026-11-24; findings/0093). No dump when the coprocessor does not go to
- * sleep (it would not start again, R47) or the controller does not come up. Hibernation and
- * resume: refused; marking the dump stack's memory for hibernation: nothing touched.
+ * interrupts off. The controller is brought down the normal way (queues deleted, NVMe
+ * shutdown, CC.EN off, the coprocessor asleep, RUN off, the reset) from wherever the normal
+ * copy left it, and up again with what stornvme sends in its crash dump mode, in the normal
+ * copy's memory, all polling (findings/0093, findings/0119, findings/0092). No dump when the
+ * coprocessor does not go to sleep (it would not start again, R47) or the controller does
+ * not come up. Hibernation and resume: refused; marking the dump stack's memory for
+ * hibernation: nothing touched.
  */
 static ULONG dump_find(PANS_ADAPTER a, PPORT_CONFIGURATION_INFORMATION config)
 {
     const struct ans_handoff *h = config->MiniportDumpData;
     int r;
 
-    a->dump = true;
     a->env.dev = a;
     a->env.dump = true;
     ans_log("dump: ans build %s loaded for dump mode %u", BUILD, config->DumpMode);
@@ -2210,10 +2208,10 @@ static ULONG dump_find(PANS_ADAPTER a, PPORT_CONFIGURATION_INFORMATION config)
         set_phase(a, ANS_PHASE_REFUSED);
         return SP_RETURN_NOT_FOUND;
     }
-    for (ULONG i = 0; i < ANS_RGN_COUNT; i++) {
+    for (ULONG i = 0; i < ANS_RGN_COUNT; i++)
         a->env.base[i] = h->base[i];
-        a->env.length[i] = h->length[i];
-    }
+    a->bounce = h->bounce;
+    a->bounce_pa = h->bounce_pa;
 
     set_phase(a, ANS_PHASE_STARTING);
     ans_takeover(&a->core, h->core, &a->env);
@@ -2222,28 +2220,19 @@ static ULONG dump_find(PANS_ADAPTER a, PPORT_CONFIGURATION_INFORMATION config)
     a->config.sart_version = h->sart_version;
     a->config.io_depth = ANS_IO_DEPTH;
     a->config.max_transfer = ANS_MAX_TRANSFER_BYTES;
-    a->config.steps = ANS_START_STORNVME_DUMP;
-    a->config.write_cache = ANS_WC_LEAVE;
-    a->config.identify = ANS_IDENTIFY_ALL;
-    r = ans_start(&a->core, &a->env, &a->config);
+    a->config.before_queues = before_queues;
+    a->config.ctx = a;
+    r = start_controller(a, ANS_IDENTIFY_ALL);
     copy_stats(a);
     if (r != ANS_OK) {
         ans_log("dump: the controller did not come up (%d), controller %s: no dump", r,
-                state_name(ans_get_state(&a->core)));
-        set_phase(a, ANS_PHASE_START_FAILED);
-        return SP_RETURN_ERROR;
-    }
-    if (!same_disks(a, h->core)) {
-        ans_log("dump: the disks changed: no dump");
-        ans_stop(&a->core);
+                ans_state_name(ans_get_state(&a->core)));
         set_phase(a, ANS_PHASE_START_FAILED);
         return SP_RETURN_ERROR;
     }
     refresh_luns(a);
-    a->disk_present = true;
-    fill_config(config);
-    a->found = true;
     set_phase(a, ANS_PHASE_UP);
+    fill_config(config);
     ans_log("dump: controller up again, %u namespaces", a->ctrl.nluns);
     return SP_RETURN_FOUND;
 }
@@ -2253,6 +2242,7 @@ AnsFindAdapter(PVOID dev, PVOID context, PVOID bus, PCHAR argument,
                PPORT_CONFIGURATION_INFORMATION config, PBOOLEAN again)
 {
     PANS_ADAPTER a = dev;
+    struct ans_dsd dsd;
     LARGE_INTEGER now;
     ULONG r;
     int pr;
@@ -2265,49 +2255,53 @@ AnsFindAdapter(PVOID dev, PVOID context, PVOID bus, PCHAR argument,
     if (config->DumpMode != 0 || dump_argument(argument))
         return dump_find(a, config);
 
-    ans_log_keep(dev);
     ans_log("find: ans build %s", BUILD);
     a->env.dev = dev;
+    if (!ans_log_keep(dev))
+        return refuse(a, SP_RETURN_ERROR);
 
-    if (!a->found) {
+    /* the first time, or again after a refusal: Storport has not started the device yet */
+    if (a->phase == ANS_PHASE_LOADED || a->phase == ANS_PHASE_REFUSED) {
         now.QuadPart = 0;
         StorPortQueryPerformanceCounter(dev, &a->env.freq, &now);
-        if (StorPortInitializeEvent(dev, &a->env.wake, StorSynchronizationEvent, FALSE) !=
-                STOR_STATUS_SUCCESS ||
-            StorPortInitializeEvent(dev, &a->idle, StorSynchronizationEvent, FALSE) !=
-                STOR_STATUS_SUCCESS) {
-            ans_log("find: cannot set up the event");
+        r = StorPortInitializeEvent(dev, &a->env.wake, StorSynchronizationEvent, FALSE);
+        if (r != STOR_STATUS_SUCCESS) {
+            ans_log("find: cannot set up the event (0x%x)", r);
+            return refuse(a, SP_RETURN_ERROR);
+        }
+        r = set_features(dev); /* Storport takes it once */
+        if (r != STOR_STATUS_SUCCESS) {
+            ans_log("find: StorPortSetFeatureList failed (0x%x)", r);
             return refuse(a, SP_RETURN_ERROR);
         }
     } else {
         /* again, after a stop (rebalance, or the device was stopped and started) */
         ans_log("find: called again; mapping again");
-        a->disk_present = false;
-        a->powered_down = false;
-        a->pnp_stop = false;
         RtlZeroMemory(a->scsi_state.hidden, sizeof(a->scsi_state.hidden));
     }
-    if (!a->found) /* Storport takes it once */
-        set_features(dev);
 
-    r = map_ranges(a, config);
+    r = read_dsd(a, &dsd);
     if (r != SP_RETURN_FOUND)
         return refuse(a, r);
-    r = read_dsd(a);
+    r = map_ranges(a, config, &dsd);
     if (r != SP_RETURN_FOUND)
         return refuse(a, r);
-    if (!a->worker && StorPortInitializeWorker(dev, &a->worker) != STOR_STATUS_SUCCESS) {
-        ans_log("find: cannot set up the work item");
-        return refuse(a, SP_RETURN_ERROR);
+    if (!a->worker) {
+        r = StorPortInitializeWorker(dev, &a->worker);
+        if (r != STOR_STATUS_SUCCESS) {
+            ans_log("find: cannot set up the work item (0x%x)", r);
+            return refuse(a, SP_RETURN_ERROR);
+        }
+    }
+    if (!a->bounce) {
+        r = alloc_bounce(a);
+        if (r != STOR_STATUS_SUCCESS) {
+            ans_log("find: no memory for the bounce buffer (0x%x)", r);
+            return refuse(a, SP_RETURN_ERROR);
+        }
     }
 
-    if (!ans_can_start(&a->core)) {
-        /* stopped while it ran, or not stopped: not started again in this boot */
-        ans_log("find: the controller (%s) cannot be started again in this boot",
-                state_name(ans_get_state(&a->core)));
-        return refuse(a, SP_RETURN_ERROR);
-    }
-    /* Handed over stopped? Leaves both lines low before Storport connects them (c. 4). */
+    /* Handed over stopped? Leaves both lines low before Storport connects them. */
     pr = ans_probe(&a->core, &a->env);
     if (pr != ANS_OK) {
         ans_log("find: the controller was not handed over stopped (%d): not taken", pr);
@@ -2316,15 +2310,17 @@ AnsFindAdapter(PVOID dev, PVOID context, PVOID bus, PCHAR argument,
 
     a->config.io_depth = ANS_IO_DEPTH;
     a->config.max_transfer = ANS_MAX_TRANSFER_BYTES;
-    a->config.steps = ANS_START_STORNVME; /* every start sends what stornvme's sends */
+    a->config.before_queues = before_queues; /* every start sends what stornvme's sends */
+    a->config.ctx = a;
     fill_config(config);
 
     r = StorPortSetAdapterBusType(dev, ANS_BUS_TYPE_NVME);
-    if (r != STOR_STATUS_SUCCESS)
+    if (r != STOR_STATUS_SUCCESS) {
         ans_log("find: StorPortSetAdapterBusType failed (0x%x)", r);
+        return refuse(a, SP_RETURN_ERROR);
+    }
     fill_handoff(a, config);
 
-    a->found = true;
     set_phase(a, ANS_PHASE_FOUND);
     ans_log("find: done; Storport connects the interrupts next");
     return SP_RETURN_FOUND;
@@ -2356,17 +2352,15 @@ ULONG DriverEntry(PVOID driver, PVOID registry)
 
     init.DeviceExtensionSize = sizeof(ANS_ADAPTER);
     init.SrbExtensionSize = sizeof(struct ans_srb_ext);
-    init.NumberOfAccessRanges = ANS_RGN_COUNT;
+    init.NumberOfAccessRanges = ANS_NODE_RANGES;
     /* INQUIRY and the like are answered by the CPU; reads and writes are never mapped */
     init.MapBuffers = STOR_MAP_NON_READ_WRITE_BUFFERS;
     init.NeedPhysicalAddresses = TRUE;
     init.TaggedQueuing = TRUE;
     init.AutoRequestSense = TRUE;
     init.MultipleRequestPerLu = TRUE;
-    /*
-     * Classic SCSI_REQUEST_BLOCK. ScsiAdapterFilterResourceRequirements is answered before
-     * HwFindAdapter (resfilter.h); nothing else is asked of the miniport (findings/0092).
-     */
+    /* Classic SCSI_REQUEST_BLOCK. ScsiAdapterFilterResourceRequirements is answered before
+       HwFindAdapter (filter_resources()). */
     init.FeatureSupport = STOR_FEATURE_ADAPTER_CONTROL_PRE_FINDADAPTER |
                           STOR_FEATURE_DEVICE_NAME_NO_SUFFIX;
 

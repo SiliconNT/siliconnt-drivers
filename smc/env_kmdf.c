@@ -56,7 +56,7 @@ uint32_t coproc_env_wait(struct coproc_env *env, uint32_t usec)
     KeWaitForSingleObject(&env->wake, Executive, KernelMode, FALSE, &timeout);
     WdfInterruptAcquireLock(env->irq);
     us = (KeQueryInterruptTime() - t0) / 10; /* 100 ns units */
-    return us ? (uint32_t)(us < MAXULONG ? us : MAXULONG) : 1;
+    return us ? (uint32_t)us : 1;
 }
 
 /* m1n1's dma_wmb() and dma_rmb(): dmb oshst, dmb oshld. */

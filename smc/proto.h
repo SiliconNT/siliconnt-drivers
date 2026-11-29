@@ -28,7 +28,8 @@
 uint64_t smc_msg_initialize(uint8_t id);
 uint64_t smc_msg_write_key(uint32_t key, uint32_t size, uint8_t id);
 
-uint8_t smc_msg_type(uint64_t msg); /* a command's type, an answer's result */
+uint8_t smc_msg_type(uint64_t msg);   /* SMC_MSG_NOTIFICATION or an answer */
+uint8_t smc_msg_result(uint64_t msg); /* an answer's result: 0 is success */
 uint8_t smc_msg_id(uint64_t msg);
 
 /* Whether len bytes at addr lie within the size bytes at base. */

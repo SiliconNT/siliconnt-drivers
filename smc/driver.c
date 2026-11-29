@@ -224,7 +224,7 @@ static NTSTATUS smc_write_key(PSMC_DEVICE d, ULONG key, ULONG value)
         status = STATUS_IO_DEVICE_ERROR;
     else if (!smc_wait(d, answered))
         status = STATUS_IO_TIMEOUT;
-    else if (smc_msg_type(d->reply) != 0)
+    else if (smc_msg_result(d->reply) != 0)
         status = STATUS_IO_DEVICE_ERROR;
     else
         status = STATUS_SUCCESS;

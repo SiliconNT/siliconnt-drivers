@@ -114,7 +114,7 @@ static void test_proto(void)
     /* "gP1c", 4 bytes, id 1 */
     CHECK(smc_msg_write_key(0x67503163, 4, 1) == 0x6750316300041011ull);
     /* R46: the SMC refused a read of gP1c with 0x41082, RESULT 0x82, ID 1 */
-    CHECK(smc_msg_type(0x41082) == 0x82 && smc_msg_id(0x41082) == 1);
+    CHECK(smc_msg_result(0x41082) == 0x82 && smc_msg_id(0x41082) == 1);
     /* R46: the shared area at 0x38de7c000, in the region 0x38de00000 + 0x100000 */
     CHECK(smc_region_holds(0x38de00000, 0x100000, 0x38de7c000, 4));
     CHECK(smc_region_holds(0x38de00000, 0x100000, 0x38defc000, 0x4000));

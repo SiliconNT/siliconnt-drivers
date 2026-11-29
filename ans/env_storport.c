@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * The core's environment on Windows: ans_env.h, implemented with Storport.
- * The locking rules are in adapter.h; what Storport gives: SiliconNT findings/0071.
+ * The core's environment on Windows: ans_env.h and coproc_env.h, implemented with
+ * Storport. The locking rules are in adapter.h; what Storport gives: SiliconNT
+ * findings/0071.
  */
 
 #include "adapter.h"
@@ -17,35 +18,40 @@
 /* --------------------------------------------------------------------------------- */
 /* Registers                                                                           */
 
-uint32_t ans_env_read32(struct ans_env *env, enum ans_region rgn, uint32_t offset)
+struct coproc_regs *ans_env_regs(struct coproc_env *env, enum ans_region rgn)
 {
-    return StorPortReadRegisterUlong(env->dev, (PULONG)(env->base[rgn] + offset));
+    return &env->regs[rgn];
 }
 
-void ans_env_write32(struct ans_env *env, enum ans_region rgn, uint32_t offset, uint32_t value)
+uint32_t coproc_env_read32(struct coproc_regs *regs, uint32_t offset)
 {
-    StorPortWriteRegisterUlong(env->dev, (PULONG)(env->base[rgn] + offset), value);
+    return StorPortReadRegisterUlong(regs->dev, (PULONG)(regs->base + offset));
 }
 
-uint64_t ans_env_read64(struct ans_env *env, enum ans_region rgn, uint32_t offset)
+void coproc_env_write32(struct coproc_regs *regs, uint32_t offset, uint32_t value)
 {
-    return StorPortReadRegisterUlong64(env->dev, (PULONG64)(env->base[rgn] + offset));
+    StorPortWriteRegisterUlong(regs->dev, (PULONG)(regs->base + offset), value);
 }
 
-void ans_env_write64(struct ans_env *env, enum ans_region rgn, uint32_t offset, uint64_t value)
+uint64_t coproc_env_read64(struct coproc_regs *regs, uint32_t offset)
 {
-    StorPortWriteRegisterUlong64(env->dev, (PULONG64)(env->base[rgn] + offset), value);
+    return StorPortReadRegisterUlong64(regs->dev, (PULONG64)(regs->base + offset));
+}
+
+void coproc_env_write64(struct coproc_regs *regs, uint32_t offset, uint64_t value)
+{
+    StorPortWriteRegisterUlong64(regs->dev, (PULONG64)(regs->base + offset), value);
 }
 
 /* --------------------------------------------------------------------------------- */
 /* The lock                                                                            */
 
-void ans_env_enter(struct ans_env *env)
+void ans_env_enter(struct coproc_env *env)
 {
     StorPortAcquireSpinLock(env->dev, InterruptLock, NULL, &env->lock);
 }
 
-void ans_env_leave(struct ans_env *env)
+void ans_env_leave(struct coproc_env *env)
 {
     StorPortReleaseSpinLock(env->dev, &env->lock);
 }
@@ -66,7 +72,7 @@ static void zero(void *va, size_t size)
  * The crash dump's copy allocates nothing: it hands out again what the core gave back,
  * the smallest block that is large enough (ans_env.h).
  */
-static bool pool_take(struct ans_env *env, size_t size, struct ans_dma *dma)
+static bool pool_take(struct coproc_env *env, size_t size, struct coproc_dma *dma)
 {
     struct ans_pooled *best = NULL;
 
@@ -90,7 +96,7 @@ static bool pool_take(struct ans_env *env, size_t size, struct ans_dma *dma)
 }
 
 /* The block keeps the size it was first allocated with. */
-static void pool_give(struct ans_env *env, const struct ans_dma *dma)
+static void pool_give(struct coproc_env *env, const struct coproc_dma *dma)
 {
     struct ans_pooled *empty = NULL;
 
@@ -114,7 +120,7 @@ static void pool_give(struct ans_env *env, const struct ans_dma *dma)
  * handed out; env_priv keeps the address the allocation really starts at. Not zeroed by
  * Storport: zeroed here, before the lock is taken back, because uncached writes are slow.
  */
-bool ans_env_dma_alloc(struct ans_env *env, size_t size, struct ans_dma *dma)
+bool coproc_env_dma_alloc(struct coproc_env *env, size_t size, struct coproc_dma *dma)
 {
     PHYSICAL_ADDRESS low, high, boundary, pa;
     PVOID va = NULL;
@@ -150,7 +156,7 @@ bool ans_env_dma_alloc(struct ans_env *env, size_t size, struct ans_dma *dma)
     return true;
 }
 
-void ans_env_dma_free(struct ans_env *env, struct ans_dma *dma)
+void coproc_env_dma_free(struct coproc_env *env, struct coproc_dma *dma)
 {
     PHYSICAL_ADDRESS pa;
     PVOID va = dma->env_priv;
@@ -170,13 +176,13 @@ void ans_env_dma_free(struct ans_env *env, struct ans_dma *dma)
 /* --------------------------------------------------------------------------------- */
 /* Waiting, barriers, log                                                              */
 
-void ans_env_udelay(struct ans_env *env, uint32_t usec)
+void coproc_env_udelay(struct coproc_env *env, uint32_t usec)
 {
     UNREFERENCED_PARAMETER(env);
     StorPortStallExecution(usec);
 }
 
-static ULONGLONG now_ticks(struct ans_env *env)
+static ULONGLONG now_ticks(struct coproc_env *env)
 {
     LARGE_INTEGER t;
 
@@ -192,7 +198,7 @@ static ULONGLONG now_ticks(struct ans_env *env)
  * is the time that really went by, from the performance counter. The crash dump's copy
  * spins: nothing else runs, and the core polls between waits.
  */
-uint32_t ans_env_wait(struct ans_env *env, uint32_t usec)
+uint32_t coproc_env_wait(struct coproc_env *env, uint32_t usec)
 {
     LARGE_INTEGER timeout;
     ULONGLONG t0, us;
@@ -213,19 +219,19 @@ uint32_t ans_env_wait(struct ans_env *env, uint32_t usec)
 }
 
 /* m1n1's dma_wmb() and dma_rmb(): dmb oshst, dmb oshld. */
-void ans_env_wmb(struct ans_env *env)
+void coproc_env_wmb(struct coproc_env *env)
 {
     UNREFERENCED_PARAMETER(env);
     __dmb(_ARM64_BARRIER_OSHST);
 }
 
-void ans_env_rmb(struct ans_env *env)
+void coproc_env_rmb(struct coproc_env *env)
 {
     UNREFERENCED_PARAMETER(env);
     __dmb(_ARM64_BARRIER_OSHLD);
 }
 
-void ans_env_log(struct ans_env *env, const char *fmt, ...)
+void coproc_env_log(struct coproc_env *env, const char *fmt, ...)
 {
     va_list ap;
 

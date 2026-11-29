@@ -34,8 +34,14 @@
 
 /* A block of device memory the crash dump's copy keeps to hand out again (ans_env.h). */
 struct ans_pooled {
-    struct ans_dma dma; /* dma.size: how large the block is */
+    struct coproc_dma dma; /* dma.size: how large the block is */
     bool in_use;
+};
+
+/* One mapped register range (coproc_env.h). */
+struct coproc_regs {
+    void *dev;           /* the device extension */
+    volatile UCHAR *base;
 };
 
 /*
@@ -49,20 +55,20 @@ struct ans_pooled {
  * The crash dump's copy of the driver has no lock, no interrupts and no clock of Storport's:
  * one processor, one call at a time, waits spin (findings/0093).
  */
-struct ans_env {
-    void *dev;                             /* the device extension */
-    volatile UCHAR *base[ANS_RGN_COUNT];   /* the mapped ranges the core uses */
-    bool dump;                             /* the crash dump's copy (findings/0093) */
+struct coproc_env {
+    void *dev;                               /* the device extension */
+    struct coproc_regs regs[ANS_RGN_COUNT];  /* the mapped ranges the core uses */
+    bool dump;                               /* the crash dump's copy (findings/0093) */
     STOR_LOCK_HANDLE lock;
-    STOR_EVENT wake;                       /* set by the DPC after every interrupt */
-    LARGE_INTEGER freq;                    /* performance counter frequency */
-    volatile bool waiting;                 /* a passive caller sleeps in ans_env_wait() */
-    struct ans_pooled pool[ANS_DUMP_POOL]; /* the crash dump's copy only */
+    STOR_EVENT wake;                         /* set by the DPC after every interrupt */
+    LARGE_INTEGER freq;                      /* performance counter frequency */
+    volatile bool waiting;                   /* a passive caller sleeps in coproc_env_wait() */
+    struct ans_pooled pool[ANS_DUMP_POOL];   /* the crash dump's copy only */
 };
 
 /* PASSIVE_LEVEL only: take and give back the interrupt lock around a call that waits. */
-void ans_env_enter(struct ans_env *env);
-void ans_env_leave(struct ans_env *env);
+void ans_env_enter(struct coproc_env *env);
+void ans_env_leave(struct coproc_env *env);
 
 /* What the worker does for a request (struct ans_srb_ext.job). */
 enum ans_job {
@@ -112,7 +118,7 @@ struct ans_handoff {
 };
 
 typedef struct _ANS_ADAPTER {
-    struct ans_env env;
+    struct coproc_env env;
     struct ans_core core;
     struct ans_config config;
     enum ans_phase phase;                /* where the adapter stands (log.h); also in the log */

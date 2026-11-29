@@ -57,11 +57,11 @@
     <ClCompile Include="dsd.c" />
     <ClCompile Include="log.c" />
     <ClCompile Include="format.c" />
-    <ClCompile Include="core\asc.c" />
     <ClCompile Include="core\nvme.c" />
     <ClCompile Include="core\pmgr.c" />
-    <ClCompile Include="core\rtkit.c" />
     <ClCompile Include="core\sart.c" />
+    <ClCompile Include="..\coproc\asc.c" />
+    <ClCompile Include="..\coproc\rtkit.c" />
     <Inf Include="ans.inf" />
     <FilesToPackage Include="$(TargetPath)" />
   </ItemGroup>

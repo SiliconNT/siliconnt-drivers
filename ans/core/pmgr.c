@@ -35,7 +35,7 @@ int ans_pmgr_reset(struct ans_core *core)
 
     ans_set32(core, ANS_RGN_PMGR, PMGR_PS_REG, PMGR_DEV_DISABLE);
     ans_set32(core, ANS_RGN_PMGR, PMGR_PS_REG, PMGR_RESET);
-    ans_env_udelay(core->env, 10);
+    coproc_env_udelay(core->env, 10);
     ans_clear32(core, ANS_RGN_PMGR, PMGR_PS_REG, PMGR_RESET);
     ans_clear32(core, ANS_RGN_PMGR, PMGR_PS_REG, PMGR_DEV_DISABLE);
 

@@ -143,7 +143,7 @@ static void set_phase(PANS_ADAPTER a, enum ans_phase phase)
  */
 static void copy_stats(PANS_ADAPTER a)
 {
-    const struct ans_stats *s = ans_get_stats(&a->core);
+    struct ans_stats s;
     static const enum ans_log_counter where[5] = {
         ANS_LC_STATS_MSGS_IGNORED, ANS_LC_STATS_MSGS_REFUSED, ANS_LC_STATS_MSGS_LOST,
         ANS_LC_STATS_NVMMU_INVAL_FAILED, ANS_LC_STATS_STRAY_COMPLETIONS,
@@ -151,11 +151,12 @@ static void copy_stats(PANS_ADAPTER a)
     uint32_t now[5];
     bool moved = false;
 
-    now[0] = s->msgs_ignored;
-    now[1] = s->msgs_refused;
-    now[2] = s->msgs_lost;
-    now[3] = s->nvmmu_inval_failed;
-    now[4] = s->stray_completions;
+    ans_get_stats(&a->core, &s);
+    now[0] = s.msgs_ignored;
+    now[1] = s.msgs_refused;
+    now[2] = s.msgs_lost;
+    now[3] = s.nvmmu_inval_failed;
+    now[4] = s.stray_completions;
     for (int i = 0; i < 5; i++) {
         if ((uint32_t)ans_log_get(where[i]) != now[i]) {
             moved = true;
@@ -167,6 +168,15 @@ static void copy_stats(PANS_ADAPTER a)
         ans_log("stats: msgs_ignored %u msgs_refused %u msgs_lost %u nvmmu_inval_failed %u "
                 "stray_completions %u",
                 now[0], now[1], now[2], now[3], now[4]);
+}
+
+/* The core's count of completions for a tag that was not in flight. */
+static uint32_t stray_completions(PANS_ADAPTER a)
+{
+    struct ans_stats s;
+
+    ans_get_stats(&a->core, &s);
+    return s.stray_completions;
 }
 
 static void add64(enum ans_log_counter lo, enum ans_log_counter hi, ULONG n)
@@ -1392,10 +1402,10 @@ static BOOLEAN dump_interrupt(PANS_ADAPTER a)
 
     if (a->phase != ANS_PHASE_UP)
         return FALSE;
-    stray = ans_get_stats(&a->core)->stray_completions;
+    stray = stray_completions(a);
     found = ans_isr(&a->core, io_done, a);
     ans_mbox_service(&a->core);
-    if (ans_get_stats(&a->core)->stray_completions != stray)
+    if (stray_completions(a) != stray)
         controller_fatal(a, "a completion nobody waits for");
     after_core(a, "poll");
     return found ? TRUE : FALSE;
@@ -1515,10 +1525,10 @@ BOOLEAN AnsInterrupt(PVOID dev)
 
     if (a->env.dump)
         return dump_interrupt(a);
-    stray = ans_get_stats(&a->core)->stray_completions;
+    stray = stray_completions(a);
     found = ans_isr(&a->core, io_done, a);
 
-    if (ans_get_stats(&a->core)->stray_completions != stray) /* looked at here too (0xcc84) */
+    if (stray_completions(a) != stray) /* looked at here too (0xcc84) */
         controller_fatal(a, "a completion nobody waits for");
     wanted = a->dpc_wanted;
     a->dpc_wanted = false;
@@ -2031,7 +2041,8 @@ static ULONG map_ranges(PANS_ADAPTER a, PPORT_CONFIGURATION_INFORMATION config,
                     (unsigned long long)range->RangeStart.QuadPart);
             return SP_RETURN_ERROR;
         }
-        a->env.base[i] = base;
+        a->env.regs[i].dev = a;
+        a->env.regs[i].base = base;
         ans_log("find: range %u: entry %u, %016llx, 0x%x bytes", i, at,
                 (unsigned long long)range->RangeStart.QuadPart, range->RangeLength);
     }
@@ -2151,7 +2162,7 @@ static void fill_handoff(PANS_ADAPTER a, PPORT_CONFIGURATION_INFORMATION config)
         h->build[i] = i < sizeof(HANDOFF_BUILD) ? HANDOFF_BUILD[i] : '\0';
     h->core = &a->core;
     for (i = 0; i < ANS_RGN_COUNT; i++)
-        h->base[i] = a->env.base[i];
+        h->base[i] = a->env.regs[i].base;
     h->bounce = a->bounce;
     h->bounce_pa = a->bounce_pa;
     h->sart_version = a->config.sart_version;
@@ -2213,8 +2224,10 @@ static ULONG dump_find(PANS_ADAPTER a, PPORT_CONFIGURATION_INFORMATION config)
         set_phase(a, ANS_PHASE_REFUSED);
         return SP_RETURN_NOT_FOUND;
     }
-    for (ULONG i = 0; i < ANS_RGN_COUNT; i++)
-        a->env.base[i] = h->base[i];
+    for (ULONG i = 0; i < ANS_RGN_COUNT; i++) {
+        a->env.regs[i].dev = a;
+        a->env.regs[i].base = h->base[i];
+    }
     a->bounce = h->bounce;
     a->bounce_pa = h->bounce_pa;
 

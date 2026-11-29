@@ -2,8 +2,9 @@
 /*
  * The core: everything that talks to the internal disk controller of an Apple silicon
  * Mac (ANS): the coprocessor and its mailbox, the SART, the RTKit protocol, the NVMe
- * queues and the reset through the power manager. It reaches the outside world only
- * through ans_env.h, so the same code runs in the Windows miniport and in the firmware.
+ * queues and the reset through the power manager. The coprocessor and the RTKit protocol
+ * are the coprocessor layer's (../../coproc). It reaches the outside world only through
+ * ans_env.h, so the same code runs in the Windows miniport and in the firmware.
  * What m1n1's and Linux's drivers, which it follows, do: SiliconNT findings/0072.
  *
  * The core sends whatever NVMe command its caller wants; it checks only what the
@@ -34,10 +35,9 @@
 #define ANS_CORE_H
 
 #include "ans_env.h"
-#include "asc.h"
 #include "nvme.h"
-#include "rtkit.h"
 #include "sart.h"
+#include "../../coproc/rtkit.h"
 
 /*
  * Tags 0..61 at this interface. The controller sees them as 1..62: its two queues share
@@ -245,20 +245,21 @@ struct ans_core {
     enum ans_hw hw;
     uint32_t admin_cancels; /* ans_cancel_admin() calls; an ans_admin() that sees it change
                                gives up */
-    struct ans_env *env;
+    struct coproc_env *env;
+    struct coproc_regs *regs[ANS_RGN_COUNT];
     struct ans_config config;
     struct ans_info info;
     struct ans_ns ns[ANS_MAX_NAMESPACES]; /* by namespace number, from 1 */
-    struct ans_stats stats;
-    struct ans_asc asc;
+    uint32_t nvmmu_inval_failed; /* for ans_get_stats() */
+    uint32_t stray_completions;
     struct ans_sart sart;
-    struct ans_rtkit rtkit;
+    struct coproc_rtkit rtkit;
     struct ans_nvme nvme;
 };
 
 /*
  * ans_start(), ans_stop() and ans_admin() wait, and are the only calls that call
- * ans_env_wait(); the first two are the only ones that allocate or free device memory.
+ * coproc_env_wait(); the first two are the only ones that allocate or free device memory.
  * The others never wait, allocate or free, and may be called with the environment's lock
  * held at any IRQL.
  *
@@ -323,8 +324,8 @@ struct ans_core {
  * counts as failed (ANS_FAILED). The caller's environment gives the device memory the
  * other copy had back out again when ans_start() asks for it (ans_env.h).
  */
-int ans_probe(struct ans_core *core, struct ans_env *env);
-int ans_start(struct ans_core *core, struct ans_env *env, const struct ans_config *config);
+int ans_probe(struct ans_core *core, struct coproc_env *env);
+int ans_start(struct ans_core *core, struct coproc_env *env, const struct ans_config *config);
 void ans_stop(struct ans_core *core);
 int ans_rw(struct ans_core *core, uint16_t tag, const struct ans_rw *rw);
 int ans_flush(struct ans_core *core, uint16_t tag, uint32_t nsid);
@@ -340,13 +341,13 @@ void ans_completion_read(struct ans_core *core, int status, struct ans_completio
 bool ans_fatal(struct ans_core *core);
 uint32_t ans_isr(struct ans_core *core, ans_done_fn *done, void *ctx);
 void ans_mbox_service(struct ans_core *core);
-void ans_takeover(struct ans_core *core, const struct ans_core *from, struct ans_env *env);
+void ans_takeover(struct ans_core *core, const struct ans_core *from, struct coproc_env *env);
 
 enum ans_state ans_get_state(const struct ans_core *core);
 const char *ans_state_name(enum ans_state state); /* "off", "ready" ... for logs */
 const struct ans_info *ans_get_info(const struct ans_core *core);
 /* Namespace nsid (1..info->nn) if the controller has it and it has blocks, else NULL. */
 const struct ans_ns *ans_get_ns(const struct ans_core *core, uint32_t nsid);
-const struct ans_stats *ans_get_stats(const struct ans_core *core);
+void ans_get_stats(const struct ans_core *core, struct ans_stats *stats);
 
 #endif

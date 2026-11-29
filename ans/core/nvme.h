@@ -35,9 +35,9 @@ struct ans_nvme_cmd {
 };
 
 struct ans_nvme_queue_mem {
-    struct ans_dma tcbs; /* NVMMU command table, one 128-byte entry per tag */
-    struct ans_dma cmds; /* submission queue, slot = tag (linear submission) */
-    struct ans_dma cqes; /* completion queue */
+    struct coproc_dma tcbs; /* NVMMU command table, one 128-byte entry per tag */
+    struct coproc_dma cmds; /* submission queue, slot = tag (linear submission) */
+    struct coproc_dma cqes; /* completion queue */
     uint8_t cq_head;
     uint8_t cq_phase;
 };
@@ -52,9 +52,9 @@ enum ans_admin_wait {
 
 struct ans_nvme {
     struct ans_nvme_queue_mem q[ANS_NVME_QUEUES];
-    struct ans_dma prp;      /* one 4 KiB page per slot, 0 for the admin queue, tag + 1 for an
+    struct coproc_dma prp;      /* one 4 KiB page per slot, 0 for the admin queue, tag + 1 for an
                                 I/O tag: the command's PRP list, or a deallocate's ranges */
-    struct ans_dma identify; /* one page for identify data */
+    struct coproc_dma identify; /* one page for identify data */
     uint64_t inflight;       /* I/O tags handed to the controller and not completed */
     enum ans_admin_wait admin;
     int admin_status;

@@ -14,7 +14,6 @@
 #define NVME_TIMEOUT          1000000
 #define NVME_ENABLE_TIMEOUT   5000000
 #define NVME_SHUTDOWN_TIMEOUT 5000000
-#define RTKIT_TIMEOUT         1000000 /* m1n1: USEC_PER_SEC for HELLO and the endpoint map */
 #define BOOT_STATUS_TIMEOUT   1000000
 
 /* How long one wait for the coprocessor or the controller lasts. */
@@ -112,15 +111,15 @@
 /* Device memory                                                                   */
 
 /*
- * The environment may give up its lock inside ans_env_dma_alloc() and _free(), and
+ * The environment may give up its lock inside coproc_env_dma_alloc() and _free(), and
  * the interrupt handler may then run: the core's own record changes only before or
  * after, never half way.
  */
-bool ans_dma_alloc(struct ans_core *core, size_t size, struct ans_dma *dma)
+bool ans_dma_alloc(struct ans_core *core, size_t size, struct coproc_dma *dma)
 {
-    struct ans_dma tmp;
+    struct coproc_dma tmp;
 
-    if (!ans_env_dma_alloc(core->env, size, &tmp)) {
+    if (!coproc_env_dma_alloc(core->env, size, &tmp)) {
         ans_log(core, "nvme: cannot allocate 0x%llx bytes of device memory",
                 (unsigned long long)size);
         return false;
@@ -129,14 +128,14 @@ bool ans_dma_alloc(struct ans_core *core, size_t size, struct ans_dma *dma)
     return true;
 }
 
-void ans_dma_free(struct ans_core *core, struct ans_dma *dma)
+void ans_dma_free(struct ans_core *core, struct coproc_dma *dma)
 {
-    struct ans_dma tmp = *dma;
+    struct coproc_dma tmp = *dma;
 
     if (!tmp.va)
         return;
     dma->va = NULL;
-    ans_env_dma_free(core->env, &tmp);
+    coproc_env_dma_free(core->env, &tmp);
 }
 
 static bool alloc_queue(struct ans_core *core, struct ans_nvme_queue_mem *q)
@@ -155,11 +154,49 @@ static void free_queue(struct ans_core *core, struct ans_nvme_queue_mem *q)
     ans_dma_free(core, &q->cqes);
 }
 
+/*
+ * A buffer the coprocessor asks for: memory of the core's, let through the SART. Asked for
+ * only while the coprocessor is being started or stopped (coproc_rtkit_service()'s
+ * can_buffer), where the core may allocate.
+ */
+static enum coproc_rtkit_given ans_rtkit_buffer(void *ctx, struct coproc_rtkit_buffer *buf)
+{
+    struct ans_core *core = ctx;
+
+    if (!ans_dma_alloc(core, buf->size, &buf->dma))
+        return COPROC_RTKIT_REFUSED;
+    if (!ans_sart_add(core, buf->dma.dva, buf->size)) {
+        ans_log(core, "nvme: sart_add_allowed_region failed (%016llx, 0x%llx)",
+                (unsigned long long)buf->dma.dva, (unsigned long long)buf->size);
+        ans_dma_free(core, &buf->dma);
+        return COPROC_RTKIT_REFUSED;
+    }
+    buf->iova = buf->dma.dva;
+    return COPROC_RTKIT_TELL;
+}
+
+/* Returns false when the buffer's SART entry could not be taken back. */
+static bool ans_rtkit_unbuffer(void *ctx, struct coproc_rtkit_buffer *buf)
+{
+    struct ans_core *core = ctx;
+    bool removed = ans_sart_remove(core, buf->dma.dva, buf->size);
+
+    if (!removed)
+        ans_log(core, "nvme: sart_remove_allowed_region failed (%016llx, 0x%llx)",
+                (unsigned long long)buf->dma.dva, (unsigned long long)buf->size);
+    ans_dma_free(core, &buf->dma);
+    return removed;
+}
+
+/* The disk controller's own endpoints say nothing the core needs: recv is NULL. */
+static const struct coproc_rtkit_ops ans_rtkit_ops = {ans_rtkit_buffer, ans_rtkit_unbuffer,
+                                                      NULL};
+
 /* Returns false when an entry of the SART could not be taken back. */
 static bool free_all_memory(struct ans_core *core)
 {
     struct ans_nvme *nvme = &core->nvme;
-    bool sart_clean = ans_rtkit_free(core);
+    bool sart_clean = coproc_rtkit_free(&core->rtkit);
 
     ans_sart_remove_all(core);
     free_queue(core, &nvme->q[ANS_NVME_IOQ]);
@@ -184,14 +221,14 @@ void ans_nvme_submit(struct ans_core *core, enum ans_nvme_queue queue, uint32_t 
      * Dwords 2, 3 and the metadata pointer (0x08-0x17) are never used: they stay zero, as
      * the memory came.
      */
-    ans_dma_write64(&q->cmds, c + CMD_DW0,
+    coproc_dma_write64(&q->cmds, c + CMD_DW0,
                     cmd->opcode | ((uint64_t)cmd->flags << 8) | ((uint64_t)slot << 16) |
                         ((uint64_t)cmd->nsid << 32));
-    ans_dma_write64(&q->cmds, c + CMD_PRP1, cmd->prp1);
-    ans_dma_write64(&q->cmds, c + CMD_PRP2, cmd->prp2);
-    ans_dma_write64(&q->cmds, c + CMD_CDW10, cmd->cdw10 | ((uint64_t)cmd->cdw11 << 32));
-    ans_dma_write64(&q->cmds, c + CMD_CDW10 + 0x08, cmd->cdw12 | ((uint64_t)cmd->cdw13 << 32));
-    ans_dma_write64(&q->cmds, c + CMD_CDW10 + 0x10, cmd->cdw14 | ((uint64_t)cmd->cdw15 << 32));
+    coproc_dma_write64(&q->cmds, c + CMD_PRP1, cmd->prp1);
+    coproc_dma_write64(&q->cmds, c + CMD_PRP2, cmd->prp2);
+    coproc_dma_write64(&q->cmds, c + CMD_CDW10, cmd->cdw10 | ((uint64_t)cmd->cdw11 << 32));
+    coproc_dma_write64(&q->cmds, c + CMD_CDW10 + 0x08, cmd->cdw12 | ((uint64_t)cmd->cdw13 << 32));
+    coproc_dma_write64(&q->cmds, c + CMD_CDW10 + 0x10, cmd->cdw14 | ((uint64_t)cmd->cdw15 << 32));
 
     if (!cmd->prp1)
         dma_flags = 0;
@@ -205,14 +242,14 @@ void ans_nvme_submit(struct ans_core *core, enum ans_nvme_queue queue, uint32_t 
      * PRPs. Linux writes these fields and leaves the rest of the 128 bytes as they are,
      * zero since the memory came (apple_nvme_submit_cmd_t8103()).
      */
-    ans_dma_write64(&q->tcbs, t + TCB_HEAD,
+    coproc_dma_write64(&q->tcbs, t + TCB_HEAD,
                     ((uint64_t)dma_flags << 8) | ((uint64_t)slot << 16) |
                         ((uint64_t)(cmd->cdw12 & 0xffff) << 32));
-    ans_dma_write64(&q->tcbs, t + TCB_PRP1, cmd->prp1);
-    ans_dma_write64(&q->tcbs, t + TCB_PRP2, cmd->prp2);
+    coproc_dma_write64(&q->tcbs, t + TCB_PRP1, cmd->prp1);
+    coproc_dma_write64(&q->tcbs, t + TCB_PRP2, cmd->prp2);
 
     /* make sure ANS2 can see the command and tcb before triggering it */
-    ans_env_wmb(core->env);
+    coproc_env_wmb(core->env);
 
     if (queue == ANS_NVME_ADMINQ)
         ans_write32(core, ANS_RGN_NVME, NVME_DB_LINEAR_ASQ, slot);
@@ -226,18 +263,18 @@ void ans_nvme_submit(struct ans_core *core, enum ans_nvme_queue queue, uint32_t 
 static void admin_completed(struct ans_core *core, uint32_t entry, uint32_t slot, int status)
 {
     struct ans_nvme *nvme = &core->nvme;
-    const struct ans_dma *cqes = &nvme->q[ANS_NVME_ADMINQ].cqes;
+    const struct coproc_dma *cqes = &nvme->q[ANS_NVME_ADMINQ].cqes;
     size_t at = (size_t)entry * NVME_CQE_SIZE;
 
     if (slot != 0 || nvme->admin != ANS_ADMIN_WAITING) {
-        core->stats.stray_completions++;
+        core->stray_completions++;
         ans_log(core, "nvme: unexpected admin completion, slot %u status 0x%x", slot, status);
         return;
     }
     nvme->admin_status = status;
-    nvme->admin_result = ans_dma_read32(cqes, at + CQE_RESULT);
-    nvme->admin_result1 = ans_dma_read32(cqes, at + CQE_RESULT1);
-    nvme->admin_phase = (uint8_t)((ans_dma_read32(cqes, at + CQE_TAG_STATUS) >> 16) & 1);
+    nvme->admin_result = coproc_dma_read32(cqes, at + CQE_RESULT);
+    nvme->admin_result1 = coproc_dma_read32(cqes, at + CQE_RESULT1);
+    nvme->admin_phase = (uint8_t)((coproc_dma_read32(cqes, at + CQE_TAG_STATUS) >> 16) & 1);
     nvme->admin = ANS_ADMIN_DONE;
 }
 
@@ -248,7 +285,7 @@ static void io_completed(struct ans_core *core, uint32_t entry, uint32_t slot, i
     uint32_t tag = slot - 1;
 
     if (slot == 0 || tag >= core->config.io_depth || !(nvme->inflight & BIT(tag))) {
-        core->stats.stray_completions++;
+        core->stray_completions++;
         ans_log(core, "nvme: completion for slot %u, which is not in flight", slot);
         return;
     }
@@ -272,13 +309,13 @@ static bool nvme_handle_cq(struct ans_core *core, enum ans_nvme_queue queue, ans
 
     for (int n = 0; n < NVME_QUEUE_SIZE; n++) {
         /* we need a DMA read barrier here since the CQ will be updated using DMA */
-        ans_env_rmb(core->env);
+        coproc_env_rmb(core->env);
         uint32_t entry = q->cq_head;
-        uint32_t dw = ans_dma_read32(&q->cqes, (size_t)entry * NVME_CQE_SIZE + CQE_TAG_STATUS);
+        uint32_t dw = coproc_dma_read32(&q->cqes, (size_t)entry * NVME_CQE_SIZE + CQE_TAG_STATUS);
         if (((dw >> 16) & 1) != q->cq_phase)
             break;
         /* the rest of the entry (dword 0) only after its phase: Linux's dma_rmb() */
-        ans_env_rmb(core->env);
+        coproc_env_rmb(core->env);
 
         uint32_t slot = dw & 0xffff;
         int status = (int)((dw >> 17) & 0x7fff);
@@ -286,7 +323,7 @@ static bool nvme_handle_cq(struct ans_core *core, enum ans_nvme_queue queue, ans
 
         ans_write32(core, ANS_RGN_NVME, NVMMU_TCB_INVAL, slot);
         if (ans_read32(core, ANS_RGN_NVME, NVMMU_TCB_STAT)) {
-            core->stats.nvmmu_inval_failed++;
+            core->nvmmu_inval_failed++;
             ans_log(core, "nvme: NVMMU invalidation for slot %u failed", slot);
         }
 
@@ -322,10 +359,8 @@ static bool rtkit_crashed(struct ans_core *core)
  */
 static void ans_pump(struct ans_core *core)
 {
-    ans_asc_flush(core);
-    ans_asc_drain(core);
-    ans_rtkit_service(core, core->state != ANS_READY);
-    ans_asc_flush(core);
+    coproc_rtkit_drain(&core->rtkit);
+    coproc_rtkit_service(&core->rtkit, core->state != ANS_READY);
     if (core->hw >= ANS_HW_NVME_EN && !rtkit_crashed(core))
         nvme_handle_cq(core, ANS_NVME_ADMINQ, NULL, NULL);
 }
@@ -361,7 +396,7 @@ static int ans_wait_or_cancel(struct ans_core *core, ans_cond_fn *cond, uint32_t
             return ANS_ERR_TIMEOUT;
         }
 
-        uint32_t spent = ans_env_wait(core->env, left < ANS_WAIT_STEP ? left : ANS_WAIT_STEP);
+        uint32_t spent = coproc_env_wait(core->env, left < ANS_WAIT_STEP ? left : ANS_WAIT_STEP);
         left = spent >= left ? 0 : left - spent;
     }
 }
@@ -372,38 +407,20 @@ static int ans_wait(struct ans_core *core, ans_cond_fn *cond, uint32_t timeout_u
     return ans_wait_or_cancel(core, cond, timeout_us, what, false);
 }
 
-static bool rtkit_past_hello(struct ans_core *core)
+/* The core's result for how coproc_rtkit_boot() or coproc_rtkit_sleep() ended. */
+static int rtkit_result(struct ans_core *core, int r)
 {
-    return core->rtkit.phase != RTKIT_WAIT_HELLO;
-}
-
-static bool rtkit_past_epmap(struct ans_core *core)
-{
-    return core->rtkit.phase != RTKIT_WAIT_EPMAP;
-}
-
-static bool rtkit_running(struct ans_core *core)
-{
-    return core->rtkit.phase != RTKIT_WAIT_POWER_ON;
-}
-
-static bool rtkit_asleep(struct ans_core *core)
-{
-    return core->rtkit.phase != RTKIT_WAIT_QUIESCED && core->rtkit.phase != RTKIT_WAIT_SLEEP;
-}
-
-/* Waits for the coprocessor to leave a step; fails unless it reached want. */
-static int rtkit_wait(struct ans_core *core, ans_cond_fn *cond, enum rtkit_phase want,
-                      const char *what)
-{
-    int r = ans_wait(core, cond, RTKIT_TIMEOUT, what);
-    if (r)
-        return r;
-    if (core->rtkit.phase == RTKIT_FAILED || core->rtkit.phase < want) {
-        ans_log(core, "nvme: coprocessor failed while waiting for %s", what);
-        return ANS_ERR_DEVICE;
+    switch (r) {
+        case COPROC_OK:
+            return ANS_OK;
+        case COPROC_ERR_TIMEOUT:
+            return ANS_ERR_TIMEOUT;
+        case COPROC_ERR_CRASHED:
+            core->state = ANS_CRASHED;
+            return ANS_ERR_CRASHED;
+        default: /* COPROC_ERR_FAILED */
+            return ANS_ERR_DEVICE;
     }
-    return ANS_OK;
 }
 
 static bool boot_status_ok(struct ans_core *core)
@@ -515,7 +532,7 @@ static int nvme_delete_queue(struct ans_core *core, uint8_t opcode, const char *
 static void identify_string(struct ans_core *core, size_t off, size_t len, char *out)
 {
     for (size_t i = 0; i < len; i++) {
-        uint8_t c = ans_dma_read8(&core->nvme.identify, off + i);
+        uint8_t c = coproc_dma_read8(&core->nvme.identify, off + i);
         out[i] = (c >= 0x20 && c < 0x7f) ? (char)c : ' ';
     }
     out[len] = '\0';
@@ -523,8 +540,8 @@ static void identify_string(struct ans_core *core, size_t off, size_t len, char 
 
 static uint16_t identify16(struct ans_core *core, size_t off)
 {
-    return (uint16_t)(ans_dma_read8(&core->nvme.identify, off) |
-                      (ans_dma_read8(&core->nvme.identify, off + 1) << 8));
+    return (uint16_t)(coproc_dma_read8(&core->nvme.identify, off) |
+                      (coproc_dma_read8(&core->nvme.identify, off + 1) << 8));
 }
 
 static int identify_page(struct ans_core *core, uint32_t cns, uint32_t nsid, const char *what)
@@ -542,7 +559,7 @@ static int identify_page(struct ans_core *core, uint32_t cns, uint32_t nsid, con
 /* Offsets as in Linux's struct nvme_id_ctrl (include/linux/nvme.h). */
 static int identify_controller(struct ans_core *core)
 {
-    const struct ans_dma *page = &core->nvme.identify;
+    const struct coproc_dma *page = &core->nvme.identify;
     struct ans_info *info = &core->info;
     int r = identify_page(core, NVME_ID_CNS_CTRL, 0, "identify controller");
 
@@ -555,25 +572,25 @@ static int identify_controller(struct ans_core *core)
     identify_string(core, 4, 20, info->serial);
     identify_string(core, 24, 40, info->model);
     identify_string(core, 64, 8, info->firmware);
-    uint8_t mdts = ans_dma_read8(page, 77);
+    uint8_t mdts = coproc_dma_read8(page, 77);
     /* MDTS is a power of two in units of the minimum page size, 4 KiB here */
     info->mdts_bytes = (mdts == 0 || mdts > 19) ? 0 : (NVME_PAGE << mdts);
-    info->version = ans_dma_read32(page, 80);
-    info->rtd3e = ans_dma_read32(page, 88);
-    info->rab = ans_dma_read8(page, 72);
+    info->version = coproc_dma_read32(page, 80);
+    info->rtd3e = coproc_dma_read32(page, 88);
+    info->rab = coproc_dma_read8(page, 72);
     info->cntlid = identify16(core, 78);
     info->oacs = identify16(core, 256);
-    info->frmw = ans_dma_read8(page, 260);
-    info->lpa = ans_dma_read8(page, 261);
-    info->npss = ans_dma_read8(page, 263);
-    info->fwug = ans_dma_read8(page, 319);
+    info->frmw = coproc_dma_read8(page, 260);
+    info->lpa = coproc_dma_read8(page, 261);
+    info->npss = coproc_dma_read8(page, 263);
+    info->fwug = coproc_dma_read8(page, 319);
     info->wctemp = identify16(core, 266);
     info->cctemp = identify16(core, 268);
-    info->sanicap = ans_dma_read32(page, 328);
-    info->nn = ans_dma_read32(page, 516);
+    info->sanicap = coproc_dma_read32(page, 328);
+    info->nn = coproc_dma_read32(page, 516);
     info->oncs = identify16(core, 520);
-    info->fna = ans_dma_read8(page, 524);
-    info->vwc = ans_dma_read8(page, 525);
+    info->fna = coproc_dma_read8(page, 524);
+    info->vwc = coproc_dma_read8(page, 525);
 
     /* not the serial number: logs leave the machine (R38) */
     ans_log(core, "nvme: model \"%s\" firmware \"%s\"", info->model, info->firmware);
@@ -592,27 +609,27 @@ static int identify_controller(struct ans_core *core)
  */
 static int identify_namespace(struct ans_core *core, uint32_t nsid)
 {
-    const struct ans_dma *page = &core->nvme.identify;
+    const struct coproc_dma *page = &core->nvme.identify;
     struct ans_ns *ns = &core->ns[nsid - 1];
     int r = identify_page(core, NVME_ID_CNS_NS, nsid, "identify namespace");
 
     if (r)
         return r;
-    uint64_t nsze = ans_dma_read64(page, 0);
+    uint64_t nsze = coproc_dma_read64(page, 0);
     if (nsze == 0) {
         ans_log(core, "nvme: namespace %u: inactive", nsid);
         return ANS_OK;
     }
     /* NLBAF 25, FLBAS 26, LBA formats from 128: metadata bytes, then log2 of the block size */
-    uint8_t nlbaf = ans_dma_read8(page, 25);
-    uint8_t format = ans_dma_read8(page, 26) & 0xf;
-    uint32_t lbaf = format <= nlbaf ? ans_dma_read32(page, 128 + 4 * (size_t)format) : 0;
+    uint8_t nlbaf = coproc_dma_read8(page, 25);
+    uint8_t format = coproc_dma_read8(page, 26) & 0xf;
+    uint32_t lbaf = format <= nlbaf ? coproc_dma_read32(page, 128 + 4 * (size_t)format) : 0;
     uint32_t lbads = (lbaf >> 16) & 0xff;
 
-    ns->nsfeat = ans_dma_read8(page, 24);
+    ns->nsfeat = coproc_dma_read8(page, 24);
     ns->lbaf = format;
-    ns->dps = ans_dma_read8(page, 29) & 7;
-    ns->rescap = ans_dma_read8(page, 31);
+    ns->dps = coproc_dma_read8(page, 29) & 7;
+    ns->rescap = coproc_dma_read8(page, 31);
     ns->npwg = identify16(core, 64);
     ns->npwa = identify16(core, 66);
     ns->npdg = identify16(core, 68);
@@ -621,9 +638,9 @@ static int identify_namespace(struct ans_core *core, uint32_t nsid)
     ns->nvmsetid = identify16(core, 100);
     ns->endgid = identify16(core, 102);
     for (size_t i = 0; i < sizeof(ns->nguid); i++)
-        ns->nguid[i] = ans_dma_read8(page, 104 + i);
+        ns->nguid[i] = coproc_dma_read8(page, 104 + i);
     for (size_t i = 0; i < sizeof(ns->eui64); i++)
-        ns->eui64[i] = ans_dma_read8(page, 120 + i);
+        ns->eui64[i] = coproc_dma_read8(page, 120 + i);
     ns->metadata = (uint16_t)lbaf;
     ns->block_size = lbads >= 9 && lbads < 32 ? 1u << lbads : 0;
     ns->usable = lbads >= 9 && lbads <= 12 && ns->metadata == 0 && ns->dps == 0;
@@ -693,7 +710,7 @@ static int nvme_identify(struct ans_core *core)
  */
 static int ans_hw_off(struct ans_core *core)
 {
-    ans_asc_cpu_stop(core);
+    coproc_asc_cpu_stop(&core->rtkit.asc);
     return ans_pmgr_reset(core);
 }
 
@@ -721,8 +738,7 @@ static void reset_state(struct ans_core *core)
 {
     struct ans_nvme *nvme = &core->nvme;
 
-    ans_asc_init(core);
-    ans_rtkit_init(core);
+    coproc_rtkit_init(&core->rtkit);
     core->sart.protected_mask = 0;
     core->sart.added_mask = 0;
     nvme->inflight = 0;
@@ -757,15 +773,7 @@ static int start_steps(struct ans_core *core)
     }
 
     core->hw = ANS_HW_CPU_RUN;
-    if (!ans_rtkit_boot(core))
-        return ANS_ERR_DEVICE;
-    r = rtkit_wait(core, rtkit_past_hello, RTKIT_WAIT_EPMAP, "HELLO");
-    if (r)
-        return r;
-    r = rtkit_wait(core, rtkit_past_epmap, RTKIT_WAIT_POWER_ON, "endpoint map");
-    if (r)
-        return r;
-    r = rtkit_wait(core, rtkit_running, RTKIT_RUNNING, "IOP power on");
+    r = rtkit_result(core, coproc_rtkit_boot(&core->rtkit));
     if (r)
         return r;
     core->hw = ANS_HW_RTKIT;
@@ -895,15 +903,10 @@ static void ans_teardown(struct ans_core *core)
         if (!rtkit_crashed(core) && nvme_ctrl_disable(core))
             clean = false;
     }
-    if (core->hw >= ANS_HW_RTKIT && !rtkit_crashed(core) && core->rtkit.phase != RTKIT_ASLEEP) {
-        /* asked for already: a core taken over half way through a stop (ans_takeover()) */
-        bool asked = core->rtkit.phase == RTKIT_WAIT_QUIESCED ||
-                     core->rtkit.phase == RTKIT_WAIT_SLEEP;
-
-        if ((!asked && !ans_rtkit_sleep(core)) ||
-            rtkit_wait(core, rtkit_asleep, RTKIT_ASLEEP, "IOP sleep"))
-            clean = false;
-    }
+    /* asked for already: only waited for (a core taken over half way through a stop) */
+    if (core->hw >= ANS_HW_RTKIT && !rtkit_crashed(core) && core->rtkit.phase != RTKIT_ASLEEP &&
+        rtkit_result(core, coproc_rtkit_sleep(&core->rtkit)))
+        clean = false;
     if (core->hw >= ANS_HW_CPU_RUN) {
         /* R47: a coprocessor stopped while it runs does not answer again in this boot */
         stuck = core->rtkit.booted && core->rtkit.phase != RTKIT_ASLEEP;
@@ -924,7 +927,7 @@ static void ans_teardown(struct ans_core *core)
     }
 
     core->hw = ANS_HW_NONE;
-    ans_asc_init(core);
+    coproc_asc_init(&core->rtkit.asc);
 
     if (rtkit_crashed(core) || core->state == ANS_CRASHED)
         core->state = ANS_CRASHED;
@@ -960,33 +963,45 @@ const char *ans_state_name(enum ans_state state)
 /* ----------------------------------------------------------------------------- */
 /* The interface                                                                   */
 
-int ans_probe(struct ans_core *core, struct ans_env *env)
+/*
+ * Points the core and its coprocessor layer at env, and the coprocessor layer at this copy's
+ * callbacks and core: a crash dump's copy of the caller is another image (ans_takeover()).
+ */
+static void bind_env(struct ans_core *core, struct coproc_env *env)
 {
     core->env = env;
+    for (int i = 0; i < ANS_RGN_COUNT; i++)
+        core->regs[i] = ans_env_regs(env, (enum ans_region)i);
+    coproc_rtkit_bind(&core->rtkit, env, core->regs[ANS_RGN_ASC], &ans_rtkit_ops, core);
+}
 
-    if (ans_asc_cpu_running(core)) {
+int ans_probe(struct ans_core *core, struct coproc_env *env)
+{
+    bind_env(core, env);
+
+    if (coproc_asc_cpu_running(&core->rtkit.asc)) {
         ans_log(core, "ans: coprocessor is running: the previous owner did not stop the "
                       "controller, not taking it over");
         return ANS_ERR_RUNNING;
     }
-    uint32_t n = ans_asc_discard(core);
+    uint32_t n = coproc_asc_discard(&core->rtkit.asc);
     if (n)
         ans_log(core, "ans: discarded %u stale mailbox messages", n);
     return ANS_OK;
 }
 
-int ans_start(struct ans_core *core, struct ans_env *env, const struct ans_config *config)
+int ans_start(struct ans_core *core, struct coproc_env *env, const struct ans_config *config)
 {
     if ((core->state != ANS_OFF && core->state != ANS_FAILED) || core->hw != ANS_HW_NONE) {
-        ans_env_log(env, "ans: start while %s%s", ans_state_name(core->state),
-                    core->hw != ANS_HW_NONE ? ", not stopped" : "");
+        coproc_env_log(env, "ans: start while %s%s", ans_state_name(core->state),
+                       core->hw != ANS_HW_NONE ? ", not stopped" : "");
         return ANS_ERR_STATE;
     }
-    core->env = env;
+    bind_env(core, env);
     core->config = *config;
 
     /* a running coprocessor is not taken over (findings/0071) */
-    if (ans_asc_cpu_running(core)) {
+    if (coproc_asc_cpu_running(&core->rtkit.asc)) {
         ans_log(core, "ans: coprocessor is running: the previous owner did not stop the "
                       "controller, not taking it over");
         return ANS_ERR_RUNNING;
@@ -994,7 +1009,7 @@ int ans_start(struct ans_core *core, struct ans_env *env, const struct ans_confi
 
     reset_state(core);
     /* what the previous owner left in the mailbox would be taken for the answer to HELLO */
-    uint32_t stale = ans_asc_discard(core);
+    uint32_t stale = coproc_asc_discard(&core->rtkit.asc);
     if (stale)
         ans_log(core, "ans: discarded %u stale mailbox messages", stale);
 
@@ -1045,7 +1060,7 @@ typedef char ans_core_size_check[sizeof(struct ans_core) % 8 == 0 ? 1 : -1];
  * what it was doing is waited for. What it left half done that ans_stop() would trip over is
  * put right here; the rest ans_stop() brings down step by step from where the hardware is.
  */
-void ans_takeover(struct ans_core *core, const struct ans_core *from, struct ans_env *env)
+void ans_takeover(struct ans_core *core, const struct ans_core *from, struct coproc_env *env)
 {
     /* plain stores: a structure copy could become a memcpy() call, which the core avoids */
     const volatile uint64_t *src = (const volatile uint64_t *)from;
@@ -1054,7 +1069,7 @@ void ans_takeover(struct ans_core *core, const struct ans_core *from, struct ans
 
     for (size_t i = 0; i < sizeof(*core) / 8; i++)
         dst[i] = src[i];
-    core->env = env;
+    bind_env(core, env);
     was = core->state;
 
     /* the call it was inside will not return: it failed */
@@ -1118,7 +1133,7 @@ static void check_rtkit(struct ans_core *core)
 static int nvme_build_prp(struct ans_core *core, uint32_t slot, const struct ans_segment *segs,
                           uint32_t nsegs, uint64_t *bytes, uint64_t *prp1, uint64_t *prp2)
 {
-    const struct ans_dma *list = &core->nvme.prp;
+    const struct coproc_dma *list = &core->nvme.prp;
     size_t list_off = (size_t)slot * NVME_PAGE;
     uint64_t total = 0, second = 0;
     uint32_t pages = 0;
@@ -1146,7 +1161,7 @@ static int nvme_build_prp(struct ans_core *core, uint32_t slot, const struct ans
                 }
                 if (pages == 1)
                     second = page;
-                ans_dma_write64(list, list_off + 8 * (size_t)(pages - 1), page);
+                coproc_dma_write64(list, list_off + 8 * (size_t)(pages - 1), page);
             }
             pages++;
         }
@@ -1244,7 +1259,7 @@ int ans_flush(struct ans_core *core, uint16_t tag, uint32_t nsid)
 int ans_deallocate(struct ans_core *core, uint16_t tag, uint32_t nsid,
                    const struct ans_range *ranges, uint32_t nranges)
 {
-    const struct ans_dma *page = &core->nvme.prp;
+    const struct coproc_dma *page = &core->nvme.prp;
     size_t off = ((size_t)tag + 1) * NVME_PAGE;
     struct ans_nvme_cmd cmd;
     int r = io_check(core, tag, "deallocate");
@@ -1261,10 +1276,10 @@ int ans_deallocate(struct ans_core *core, uint16_t tag, uint32_t nsid,
      * with NR FFh: 256 ranges of nothing.
      */
     for (size_t at = 0; at < NVME_PAGE; at += 8)
-        ans_dma_write64(page, off + at, 0);
+        coproc_dma_write64(page, off + at, 0);
     for (uint32_t i = 0; i < nranges; i++) {
-        ans_dma_write64(page, off + NVME_DSM_RANGE * (size_t)i, (uint64_t)ranges[i].blocks << 32);
-        ans_dma_write64(page, off + NVME_DSM_RANGE * (size_t)i + 8, ranges[i].lba);
+        coproc_dma_write64(page, off + NVME_DSM_RANGE * (size_t)i, (uint64_t)ranges[i].blocks << 32);
+        coproc_dma_write64(page, off + NVME_DSM_RANGE * (size_t)i + 8, ranges[i].lba);
     }
     nvme_cmd_zero(&cmd);
     cmd.opcode = NVME_CMD_DSM;
@@ -1355,13 +1370,13 @@ void ans_cancel_admin(struct ans_core *core)
 
 void ans_completion_read(struct ans_core *core, int status, struct ans_completion *cqe)
 {
-    const struct ans_dma *q = &core->nvme.q[ANS_NVME_IOQ].cqes;
+    const struct coproc_dma *q = &core->nvme.q[ANS_NVME_IOQ].cqes;
     size_t at = (size_t)core->nvme.cqe * NVME_CQE_SIZE;
 
     cqe->status = status;
-    cqe->result = ans_dma_read32(q, at + CQE_RESULT);
-    cqe->result1 = ans_dma_read32(q, at + CQE_RESULT1);
-    cqe->phase = (uint8_t)((ans_dma_read32(q, at + CQE_TAG_STATUS) >> 16) & 1);
+    cqe->result = coproc_dma_read32(q, at + CQE_RESULT);
+    cqe->result1 = coproc_dma_read32(q, at + CQE_RESULT1);
+    cqe->phase = (uint8_t)((coproc_dma_read32(q, at + CQE_TAG_STATUS) >> 16) & 1);
 }
 
 /*
@@ -1378,12 +1393,11 @@ uint32_t ans_isr(struct ans_core *core, ans_done_fn *done, void *ctx)
         case ANS_STARTING:
         case ANS_READY:
         case ANS_STOPPING:
-            ans_asc_flush(core);
-            if (ans_asc_drain(core))
+            if (coproc_rtkit_drain(&core->rtkit))
                 found |= ANS_ISR_MESSAGES;
             break;
         default:
-            if (ans_asc_discard(core))
+            if (coproc_asc_discard(&core->rtkit.asc))
                 found |= ANS_ISR_MESSAGES;
             break;
     }
@@ -1420,9 +1434,7 @@ void ans_mbox_service(struct ans_core *core)
     if (core->state != ANS_READY)
         return;
 
-    ans_asc_flush(core);
-    ans_rtkit_service(core, false);
-    ans_asc_flush(core);
+    coproc_rtkit_service(&core->rtkit, false);
     check_rtkit(core);
 }
 
@@ -1443,7 +1455,11 @@ const struct ans_ns *ans_get_ns(const struct ans_core *core, uint32_t nsid)
     return &core->ns[nsid - 1];
 }
 
-const struct ans_stats *ans_get_stats(const struct ans_core *core)
+void ans_get_stats(const struct ans_core *core, struct ans_stats *stats)
 {
-    return &core->stats;
+    stats->msgs_ignored = core->rtkit.ignored;
+    stats->msgs_refused = core->rtkit.refused;
+    stats->msgs_lost = core->rtkit.asc.lost_all;
+    stats->nvmmu_inval_failed = core->nvmmu_inval_failed;
+    stats->stray_completions = core->stray_completions;
 }

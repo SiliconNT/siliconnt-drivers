@@ -32,7 +32,7 @@ Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'ewdk.ps1')
 
 $out = Join-Path $PSScriptRoot 'out'
-$drivers = @('ans')
+$drivers = @('ans', 'smc')
 # Inf2Cat's name for "Windows 10 and later, ARM64"; the INFs target NTarm64.10.0...16299.
 $catalogOs = '10_GE_ARM64'
 

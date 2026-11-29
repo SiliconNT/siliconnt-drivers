@@ -1,0 +1,58 @@
+;
+; smc.inf - System Management Controller of Apple silicon Macs
+;
+; Device: ACPI\SLNT0003, the SMC0 node of the SiliconNT firmware.
+; KMDF function driver; other drivers write SMC keys through its device interface.
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider    = %SiliconNT%
+CatalogFile = smc.cat
+DriverVer   = 11/29/2026,0.1.0.0
+PnpLockdown = 1
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+smc.sys = 1,,
+
+[DestinationDirs]
+Smc_CopyFiles = 13 ; driver store, as ans.inf
+
+[Manufacturer]
+%SiliconNT% = SiliconNT,NTarm64.10.0...16299
+
+[SiliconNT.NTarm64.10.0...16299]
+%Smc.DeviceDesc% = Smc_Install, ACPI\SLNT0003
+
+[Smc_Install.NT]
+CopyFiles = Smc_CopyFiles
+
+[Smc_CopyFiles]
+smc.sys
+
+[Smc_Install.NT.Services]
+AddService = smc, 0x00000002, Smc_Service ; SPSVCINST_ASSOCSERVICE
+
+[Smc_Service]
+DisplayName   = %Smc.ServiceDesc%
+ServiceType   = 1               ; SERVICE_KERNEL_DRIVER
+StartType     = 3               ; SERVICE_DEMAND_START
+ErrorControl  = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\smc.sys
+
+[Smc_Install.NT.Wdf]
+KmdfService = smc, Smc_Wdf
+
+[Smc_Wdf]
+KmdfLibraryVersion = $KMDFVERSION$
+
+[Strings]
+SiliconNT       = "SiliconNT"
+DiskName        = "SiliconNT smc driver disk"
+Smc.DeviceDesc  = "Apple System Management Controller (SiliconNT)"
+Smc.ServiceDesc = "SiliconNT Apple System Management Controller"

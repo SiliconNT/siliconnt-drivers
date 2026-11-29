@@ -8,6 +8,7 @@ the SiliconNT repository (`docs/design/`).
 | Directory | Device | Driver |
 |---|---|---|
 | `ans/` | Internal disk controller, `ACPI\SLNT0001` | Storport miniport. It starts the controller's coprocessor, shows every namespace to Windows as a disk, reads, writes, flushes and deallocates, and answers SCSI and NVMe pass-through requests as Windows's own NVMe driver does. After a command times out, it brings the controller down and up again. For a crash dump, a second copy of the driver brings the controller down and up again by polling and writes through it. Hibernation is not supported. |
+| `smc/` | System Management Controller (SMC), `ACPI\SLNT0003` | KMDF function driver. It starts the SMC's coprocessor and quiesces it when the device stops, including at shutdown. Other kernel-mode drivers write SMC keys through its device interface (`smc_ioctl.h`). |
 
 `coproc/` is not a driver. It holds the code that the drivers share for Apple's coprocessors: the control register and mailbox (`asc.c`) and the RTKit protocol (`rtkit.c`), rewritten from m1n1 v1.9.9's MIT files (`LICENSE.m1n1`). It is plain C with no operating system in it. Each driver, and the firmware, implements `coproc_env.h` for it. The caller makes the buffers the coprocessor asks for and talks to the coprocessor's application endpoints (`rtkit.h`).
 

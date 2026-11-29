@@ -8,14 +8,15 @@
     infverif. WDK test signing and Inf2Cat are turned off in the projects; sign.ps1 does
     the signing.
 
-    The driver's log names the build: the commit of this repository (12 hex digits),
+    The disk driver's log names the build: the commit of this repository (12 hex digits),
     with "_dirty" appended when the working tree has changes. Without git it is left out.
-    The time of the build (UTC) goes into the driver too: its crash dump copy compares it
-    with the running copy's, so two builds of one commit are told apart (findings/0093).
+    The time of the build (UTC) goes into the disk driver too: its crash dump copy compares
+    it with the running copy's, so two builds of one commit are told apart (findings/0093).
 
     Output (everything under out\ is generated and deleted at the start of each build):
-      out\ans\ans.sys, out\ans\ans.inf    the unsigned driver package
-      out\build\                          intermediate files, ans.pdb and msbuild.log
+      out\ans\ans.sys, out\ans\ans.inf    the unsigned disk driver package
+      out\smc\smc.sys, out\smc\smc.inf    the unsigned SMC driver package
+      out\build\                          intermediate files, .pdb and msbuild logs
 
 .PARAMETER IsoPath
     The EWDK ISO. Default: EWDK_ge_release_svc_prod1_26100_250904-1728.iso in Downloads.
@@ -32,7 +33,7 @@ Set-StrictMode -Version Latest
 $repo  = $PSScriptRoot
 $out   = Join-Path $repo 'out'
 $build = Join-Path $out 'build'
-$drivers = @('ans')
+$drivers = @('ans', 'smc')
 
 if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
 New-Item -ItemType Directory -Path $build | Out-Null

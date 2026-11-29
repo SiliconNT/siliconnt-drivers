@@ -1,0 +1,427 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * smc.sys: owns the SMC (ACPI\SLNT0003) and writes its keys for other drivers
+ * (smc_ioctl.h).
+ *
+ * Start (EvtDeviceD0EntryPostInterruptsEnabled), as m1n1 v1.9.9 src/smc.c smc_init()
+ * does: RTKit wakes the SMC and boots it; the buffers it asks for are in its SRAM
+ * ("smc-region"), and are taken as named, with no answer. Then endpoint 0x20 is started and
+ * INITIALIZE sent; the answer is the address of the shared area, which must lie in
+ * "smc-region". Stop (EvtDeviceD0ExitPreInterruptsDisabled, also on the way to D3Final at
+ * removal and shutdown): RTKit quiesces the SMC, as m1n1's smc_shutdown() does.
+ *
+ * Writing a key: the value goes into the shared area, then WRITE_KEY; the SMC has 500 ms to
+ * answer. Notifications are taken and dropped.
+ */
+
+#include "smc.h"
+
+#include <acpiioct.h>
+#include <initguid.h> /* defines the GUID in smc_ioctl.h */
+
+#include "dsd.h"
+#include "proto.h"
+#include "smc_ioctl.h"
+
+#define SMC_POOL_TAG ((ULONG)('S' | ('m' << 8) | ('c' << 16) | ('d' << 24)))
+
+/* "_DSD", as ACPI wants a method name in a ULONG. */
+#define ACPI_METHOD_DSD ((ULONG)('_' | ('D' << 8) | ('S' << 16) | ('D' << 24)))
+
+DRIVER_INITIALIZE DriverEntry;
+static EVT_WDF_DRIVER_DEVICE_ADD smc_device_add;
+static EVT_WDF_DEVICE_PREPARE_HARDWARE smc_prepare_hardware;
+static EVT_WDF_DEVICE_RELEASE_HARDWARE smc_release_hardware;
+static EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED smc_d0_entry;
+static EVT_WDF_DEVICE_D0_EXIT_PRE_INTERRUPTS_DISABLED smc_d0_exit;
+static EVT_WDF_INTERRUPT_ISR smc_isr;
+static EVT_WDF_INTERRUPT_DPC smc_dpc;
+static EVT_WDF_IO_QUEUE_IO_INTERNAL_DEVICE_CONTROL smc_internal_ioctl;
+
+/* --------------------------------------------------------------------------------- */
+/* The coprocessor layer's callbacks; under the lock                                  */
+
+/* The SMC names its buffers in its SRAM: taken as they are, never answered. */
+static enum coproc_rtkit_given smc_buffer(void *ctx, struct coproc_rtkit_buffer *buf)
+{
+    PSMC_DEVICE d = ctx;
+
+    if (!smc_region_holds(d->sram_pa, d->sram_size, buf->iova, buf->size)) {
+        smc_log("buffer of 0x%llx bytes at %016llx is not in smc-region",
+                (unsigned long long)buf->size, (unsigned long long)buf->iova);
+        return COPROC_RTKIT_REFUSED;
+    }
+    buf->dma.va = d->sram + (buf->iova - d->sram_pa);
+    return COPROC_RTKIT_SILENT;
+}
+
+static bool smc_unbuffer(void *ctx, struct coproc_rtkit_buffer *buf)
+{
+    UNREFERENCED_PARAMETER(ctx);
+    UNREFERENCED_PARAMETER(buf);
+    return true;
+}
+
+static void smc_recv(void *ctx, uint8_t ep, uint64_t msg)
+{
+    PSMC_DEVICE d = ctx;
+
+    if (ep != SMC_ENDPOINT) {
+        smc_log("message to endpoint 0x%x: %016llx", ep, (unsigned long long)msg);
+        return;
+    }
+    if (d->state == SMC_INITIALIZING) {
+        if (smc_region_holds(d->sram_pa, d->sram_size, msg, sizeof(ULONG))) {
+            d->shmem = msg;
+            d->state = SMC_READY;
+        } else if (smc_msg_type(msg) != SMC_MSG_NOTIFICATION) {
+            smc_log("shared area at %016llx is not in smc-region", (unsigned long long)msg);
+            d->state = SMC_BROKEN;
+        }
+        return;
+    }
+    if (smc_msg_type(msg) == SMC_MSG_NOTIFICATION)
+        return;
+    if (!d->reply_due || smc_msg_id(msg) != d->id) {
+        smc_log("answer nobody waits for: %016llx", (unsigned long long)msg);
+        return;
+    }
+    d->reply = msg;
+    d->reply_due = FALSE;
+}
+
+static const struct coproc_rtkit_ops smc_rtkit_ops = {smc_buffer, smc_unbuffer, smc_recv};
+
+/* --------------------------------------------------------------------------------- */
+/* Waiting for the SMC; PASSIVE_LEVEL, under the lock                                  */
+
+/*
+ * Waits until done() is true, the conversation fails or SMC_TIMEOUT_US runs out. The DPC
+ * handles the messages; this handles them too, so none waits for the next interrupt.
+ */
+static bool smc_wait(PSMC_DEVICE d, bool (*done)(PSMC_DEVICE d))
+{
+    uint32_t left = SMC_TIMEOUT_US;
+
+    for (;;) {
+        coproc_rtkit_service(&d->rtk, false);
+        if (done(d))
+            return true;
+        if (d->rtk.phase != RTKIT_RUNNING || left == 0)
+            return false;
+        uint32_t spent = coproc_env_wait(&d->env, left);
+        left = spent >= left ? 0 : left - spent;
+    }
+}
+
+static bool initialized(PSMC_DEVICE d)
+{
+    return d->state != SMC_INITIALIZING;
+}
+
+static bool answered(PSMC_DEVICE d)
+{
+    return !d->reply_due;
+}
+
+/* --------------------------------------------------------------------------------- */
+/* Start and stop                                                                      */
+
+static NTSTATUS smc_d0_entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
+{
+    PSMC_DEVICE d = smc_get(device);
+    bool ready;
+    int r;
+
+    UNREFERENCED_PARAMETER(previous);
+    smc_lock(d);
+    coproc_rtkit_init(&d->rtk);
+    d->state = SMC_STARTING;
+    r = coproc_rtkit_boot(&d->rtk);
+    if (r != COPROC_OK) {
+        smc_log("start: RTKit did not boot (%d)", r);
+        d->state = SMC_BROKEN;
+    } else {
+        d->state = SMC_INITIALIZING;
+        d->id = 0;
+        d->reply_due = FALSE;
+        if (!coproc_rtkit_start_ep(&d->rtk, SMC_ENDPOINT) ||
+            !coproc_rtkit_send(&d->rtk, SMC_ENDPOINT, smc_msg_initialize(d->id)) ||
+            !smc_wait(d, initialized)) {
+            smc_log("start: no shared area");
+            d->state = SMC_BROKEN;
+        }
+    }
+    ready = d->state == SMC_READY;
+    smc_unlock(d);
+    if (ready)
+        smc_log("start: shared area at %016llx", (unsigned long long)d->shmem);
+    return ready ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
+}
+
+static NTSTATUS smc_d0_exit(WDFDEVICE device, WDF_POWER_DEVICE_STATE target)
+{
+    PSMC_DEVICE d = smc_get(device);
+    int r = COPROC_OK;
+
+    smc_lock(d);
+    if (d->rtk.booted) {
+        d->state = SMC_STOPPING;
+        r = coproc_rtkit_quiesce(&d->rtk);
+    }
+    coproc_rtkit_free(&d->rtk);
+    d->state = SMC_OFF;
+    smc_unlock(d);
+    smc_log("stop (WDF_POWER_DEVICE_STATE %d): %s (%d)", target,
+            r == COPROC_OK ? "quiesced" : "not quiesced", r);
+    return STATUS_SUCCESS;
+}
+
+/* --------------------------------------------------------------------------------- */
+/* Interrupt                                                                           */
+
+/* Moves the mailbox's messages into the ring; the DPC handles them. */
+static BOOLEAN smc_isr(WDFINTERRUPT irq, ULONG message)
+{
+    PSMC_DEVICE d = smc_get(WdfInterruptGetDevice(irq));
+
+    UNREFERENCED_PARAMETER(message);
+    if (!coproc_rtkit_drain(&d->rtk))
+        return FALSE;
+    WdfInterruptQueueDpcForIsr(irq);
+    return TRUE;
+}
+
+static void smc_dpc(WDFINTERRUPT irq, WDFOBJECT device)
+{
+    PSMC_DEVICE d = smc_get(device);
+
+    UNREFERENCED_PARAMETER(irq);
+    smc_lock(d);
+    if (d->state == SMC_INITIALIZING || d->state == SMC_READY)
+        coproc_rtkit_service(&d->rtk, false);
+    smc_unlock(d);
+    KeSetEvent(&d->env.wake, IO_NO_INCREMENT, FALSE);
+}
+
+/* --------------------------------------------------------------------------------- */
+/* Writing a key                                                                       */
+
+static NTSTATUS smc_write_key(PSMC_DEVICE d, ULONG key, ULONG value)
+{
+    NTSTATUS status;
+
+    smc_lock(d);
+    if (d->state != SMC_READY || d->rtk.phase != RTKIT_RUNNING) {
+        smc_unlock(d);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    WRITE_REGISTER_ULONG((volatile ULONG *)(d->sram + (d->shmem - d->sram_pa)), value);
+    coproc_env_wmb(&d->env);
+    d->id = (d->id + 1) & 0xf;
+    d->reply_due = TRUE;
+    if (!coproc_rtkit_send(&d->rtk, SMC_ENDPOINT, smc_msg_write_key(key, sizeof(value), d->id)))
+        status = STATUS_IO_DEVICE_ERROR;
+    else if (!smc_wait(d, answered))
+        status = STATUS_IO_TIMEOUT;
+    else if (smc_msg_type(d->reply) != 0)
+        status = STATUS_IO_DEVICE_ERROR;
+    else
+        status = STATUS_SUCCESS;
+    d->reply_due = FALSE;
+    smc_unlock(d);
+    smc_log("write %08x = %08x: 0x%08x", key, value, status);
+    return status;
+}
+
+static void smc_internal_ioctl(WDFQUEUE queue, WDFREQUEST request, size_t out_len,
+                               size_t in_len, ULONG code)
+{
+    PSMC_DEVICE d = smc_get(WdfIoQueueGetDevice(queue));
+    struct siliconnt_smc_write_key *in;
+    NTSTATUS status;
+
+    UNREFERENCED_PARAMETER(out_len);
+    UNREFERENCED_PARAMETER(in_len);
+    if (code != IOCTL_SILICONNT_SMC_WRITE_KEY) {
+        WdfRequestComplete(request, STATUS_INVALID_DEVICE_REQUEST);
+        return;
+    }
+    status = WdfRequestRetrieveInputBuffer(request, sizeof(*in), (PVOID *)&in, NULL);
+    if (NT_SUCCESS(status))
+        status = smc_write_key(d, in->key, in->value);
+    WdfRequestComplete(request, status);
+}
+
+/* --------------------------------------------------------------------------------- */
+/* Resources                                                                           */
+
+/* Evaluates _DSD into paged pool; the caller frees it. */
+static NTSTATUS eval_dsd(WDFDEVICE device, PVOID *out, ULONG *got)
+{
+    ACPI_EVAL_INPUT_BUFFER in;
+    WDF_MEMORY_DESCRIPTOR in_desc, out_desc;
+    ULONG_PTR returned = 0;
+    PVOID buf;
+    NTSTATUS status;
+
+    buf = ExAllocatePool2(POOL_FLAG_PAGED, SMC_DSD_SIZE, SMC_POOL_TAG);
+    if (!buf)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    RtlZeroMemory(&in, sizeof(in));
+    in.Signature = ACPI_EVAL_INPUT_BUFFER_SIGNATURE;
+    in.MethodNameAsUlong = ACPI_METHOD_DSD;
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&in_desc, &in, sizeof(in));
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&out_desc, buf, SMC_DSD_SIZE);
+    status = WdfIoTargetSendIoctlSynchronously(WdfDeviceGetIoTarget(device), NULL,
+                                               IOCTL_ACPI_EVAL_METHOD, &in_desc, &out_desc,
+                                               NULL, &returned);
+    if (!NT_SUCCESS(status)) {
+        ExFreePoolWithTag(buf, SMC_POOL_TAG);
+        return status;
+    }
+    *out = buf;
+    *got = (ULONG)returned;
+    return STATUS_SUCCESS;
+}
+
+/* The places of "smc-0", "smc-region" and "smc-2" among the node's ranges and lines. */
+struct smc_places {
+    uint32_t asc, sram, mbox;
+};
+
+static NTSTATUS read_places(WDFDEVICE device, struct smc_places *p)
+{
+    PVOID buf;
+    ULONG got;
+    NTSTATUS status = eval_dsd(device, &buf, &got);
+    enum smc_dsd_result r;
+
+    if (!NT_SUCCESS(status)) {
+        smc_log("resources: _DSD could not be evaluated (0x%08x)", status);
+        return status;
+    }
+    r = smc_dsd_find(buf, got, "memory-names", "smc-0", &p->asc);
+    if (!r)
+        r = smc_dsd_find(buf, got, "memory-names", "smc-region", &p->sram);
+    if (!r)
+        r = smc_dsd_find(buf, got, "interrupt-names", "smc-2", &p->mbox);
+    ExFreePoolWithTag(buf, SMC_POOL_TAG);
+    if (r) {
+        smc_log("resources: _DSD (%u bytes) not understood (%d)", got, r);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS smc_prepare_hardware(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST translated)
+{
+    PSMC_DEVICE d = smc_get(device);
+    struct smc_places p;
+    ULONG mem = 0, line = 0;
+    NTSTATUS status = read_places(device, &p);
+
+    if (!NT_SUCCESS(status))
+        return status;
+    for (ULONG i = 0; i < WdfCmResourceListGetCount(translated); i++) {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR t = WdfCmResourceListGetDescriptor(translated, i);
+
+        if (t->Type == CmResourceTypeMemory) {
+            PHYSICAL_ADDRESS pa = t->u.Memory.Start;
+            SIZE_T len = t->u.Memory.Length;
+
+            if (mem == p.asc) {
+                d->asc.base = MmMapIoSpaceEx(pa, len, PAGE_READWRITE | PAGE_NOCACHE);
+                d->asc_size = len;
+                if (!d->asc.base)
+                    return STATUS_INSUFFICIENT_RESOURCES;
+            } else if (mem == p.sram) {
+                d->sram = MmMapIoSpaceEx(pa, len, PAGE_READWRITE | PAGE_NOCACHE);
+                d->sram_pa = (ULONGLONG)pa.QuadPart;
+                d->sram_size = len;
+                if (!d->sram)
+                    return STATUS_INSUFFICIENT_RESOURCES;
+            }
+            mem++;
+        } else if (t->Type == CmResourceTypeInterrupt) {
+            if (line == p.mbox) {
+                WDF_INTERRUPT_CONFIG config;
+
+                WDF_INTERRUPT_CONFIG_INIT(&config, smc_isr, smc_dpc);
+                config.InterruptRaw = WdfCmResourceListGetDescriptor(raw, i);
+                config.InterruptTranslated = t;
+                status = WdfInterruptCreate(device, &config, WDF_NO_OBJECT_ATTRIBUTES,
+                                            &d->env.irq);
+                if (!NT_SUCCESS(status))
+                    return status;
+            }
+            line++;
+        }
+    }
+    if (!d->asc.base || !d->sram || !d->env.irq) {
+        smc_log("resources: %u ranges, %u lines; smc-0, smc-region or smc-2 not among them",
+                mem, line);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    coproc_rtkit_bind(&d->rtk, &d->env, &d->asc, &smc_rtkit_ops, d);
+    return STATUS_SUCCESS;
+}
+
+/* The interrupt object goes with the device (WdfInterruptCreate's parent). */
+static NTSTATUS smc_release_hardware(WDFDEVICE device, WDFCMRESLIST translated)
+{
+    PSMC_DEVICE d = smc_get(device);
+
+    UNREFERENCED_PARAMETER(translated);
+    if (d->asc.base)
+        MmUnmapIoSpace(d->asc.base, d->asc_size);
+    if (d->sram)
+        MmUnmapIoSpace(d->sram, d->sram_size);
+    d->asc.base = NULL;
+    d->sram = NULL;
+    return STATUS_SUCCESS;
+}
+
+/* --------------------------------------------------------------------------------- */
+/* Driver and device                                                                   */
+
+static NTSTATUS smc_device_add(WDFDRIVER driver, PWDFDEVICE_INIT init)
+{
+    WDF_PNPPOWER_EVENT_CALLBACKS pnp;
+    WDF_OBJECT_ATTRIBUTES attributes;
+    WDF_IO_QUEUE_CONFIG queue;
+    WDFDEVICE device;
+    NTSTATUS status;
+
+    UNREFERENCED_PARAMETER(driver);
+    WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
+    pnp.EvtDevicePrepareHardware = smc_prepare_hardware;
+    pnp.EvtDeviceReleaseHardware = smc_release_hardware;
+    pnp.EvtDeviceD0EntryPostInterruptsEnabled = smc_d0_entry;
+    pnp.EvtDeviceD0ExitPreInterruptsDisabled = smc_d0_exit;
+    WdfDeviceInitSetPnpPowerEventCallbacks(init, &pnp);
+
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, SMC_DEVICE);
+    status = WdfDeviceCreate(&init, &attributes, &device);
+    if (!NT_SUCCESS(status))
+        return status;
+    KeInitializeEvent(&smc_get(device)->env.wake, SynchronizationEvent, FALSE);
+
+    /* writing a key waits for the SMC: PASSIVE_LEVEL, one at a time */
+    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queue, WdfIoQueueDispatchSequential);
+    queue.EvtIoInternalDeviceControl = smc_internal_ioctl;
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ExecutionLevel = WdfExecutionLevelPassive;
+    status = WdfIoQueueCreate(device, &queue, &attributes, WDF_NO_HANDLE);
+    if (!NT_SUCCESS(status))
+        return status;
+    return WdfDeviceCreateDeviceInterface(device, &GUID_DEVINTERFACE_SILICONNT_SMC, NULL);
+}
+
+NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry)
+{
+    WDF_DRIVER_CONFIG config;
+
+    WDF_DRIVER_CONFIG_INIT(&config, smc_device_add);
+    return WdfDriverCreate(driver, registry, WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);
+}

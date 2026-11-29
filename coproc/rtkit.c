@@ -384,8 +384,9 @@ static void rtkit_handle_mgmt(struct coproc_rtkit *rtk, const struct asc_message
                 }
                 rtk->phase = RTKIT_RUNNING;
                 rtk->booted = true;
-            } else if (rtk->phase == RTKIT_WAIT_SLEEP && rtk->iop_power == RTKIT_POWER_SLEEP) {
-                rtk->phase = RTKIT_ASLEEP;
+            } else if (rtk->phase == RTKIT_WAIT_IOP && rtk->iop_power == rtk->iop_target) {
+                rtk->phase =
+                    rtk->iop_target == RTKIT_POWER_SLEEP ? RTKIT_ASLEEP : RTKIT_QUIESCED;
             }
             break;
         case MGMT_MSG_AP_PWR_STATE_ACK:
@@ -393,11 +394,11 @@ static void rtkit_handle_mgmt(struct coproc_rtkit *rtk, const struct asc_message
             if (rtk->phase == RTKIT_WAIT_QUIESCED && rtk->ap_power == RTKIT_POWER_QUIESCED) {
                 if (!rtkit_send(rtk, RTKIT_EP_MGMT,
                                 FIELD_PREP(MGMT_TYPE, MGMT_MSG_IOP_PWR_STATE) |
-                                    FIELD_PREP(MGMT_PWR_STATE, RTKIT_POWER_SLEEP))) {
+                                    FIELD_PREP(MGMT_PWR_STATE, rtk->iop_target))) {
                     rtkit_fail(rtk, "unable to send shutdown message");
                     return;
                 }
-                rtk->phase = RTKIT_WAIT_SLEEP;
+                rtk->phase = RTKIT_WAIT_IOP;
             }
             break;
         default:
@@ -507,6 +508,7 @@ void coproc_rtkit_service(struct coproc_rtkit *rtk, bool can_buffer)
            coproc_asc_recv(&rtk->asc, &msg)) {
         switch (rtk->phase) {
             case RTKIT_OFF:
+            case RTKIT_QUIESCED:
             case RTKIT_ASLEEP:
                 rtk->ignored++;
                 rtkit_log(rtk, "message while the IOP is not running: %llx ep 0x%x",
@@ -607,18 +609,21 @@ int coproc_rtkit_boot(struct coproc_rtkit *rtk)
 }
 
 /*
- * Puts the coprocessor to sleep and waits until it is. AP power must always go to QUIESCED
- * first, otherwise rebooting doesn't work. Also tried when the conversation failed after
- * the coprocessor was up: if it still goes to sleep it can be started again. When the sleep
- * was asked for already (a copy taken over half way through a stop), only waits.
+ * Sets IOP power to target (m1n1's rtkit_switch_power_state()) and waits until the
+ * coprocessor reports it, which is phase done. AP power must always go to QUIESCED first,
+ * otherwise rebooting doesn't work. Also tried when the conversation failed after the
+ * coprocessor was up: if it still goes down it can be started again. When the change was
+ * asked for already (a copy taken over half way through a stop), only waits.
  */
-int coproc_rtkit_sleep(struct coproc_rtkit *rtk)
+static int rtkit_power_down(struct coproc_rtkit *rtk, uint32_t target, enum rtkit_phase done,
+                            const char *what)
 {
-    if (rtk->phase != RTKIT_WAIT_QUIESCED && rtk->phase != RTKIT_WAIT_SLEEP) {
+    if (rtk->phase != RTKIT_WAIT_QUIESCED && rtk->phase != RTKIT_WAIT_IOP) {
         if (!rtk->booted || (rtk->phase != RTKIT_RUNNING && rtk->phase != RTKIT_FAILED))
             return COPROC_ERR_FAILED;
 
         rtk->asc.lost = false;
+        rtk->iop_target = target;
         rtk->phase = RTKIT_WAIT_QUIESCED;
         if (!rtkit_send(rtk, RTKIT_EP_MGMT,
                         FIELD_PREP(MGMT_TYPE, MGMT_MSG_AP_PWR_STATE) |
@@ -627,5 +632,17 @@ int coproc_rtkit_sleep(struct coproc_rtkit *rtk)
             return COPROC_ERR_FAILED;
         }
     }
-    return rtkit_wait(rtk, RTKIT_ASLEEP, "IOP sleep");
+    return rtkit_wait(rtk, done, what);
+}
+
+/* Puts the coprocessor to sleep and waits until it is. */
+int coproc_rtkit_sleep(struct coproc_rtkit *rtk)
+{
+    return rtkit_power_down(rtk, RTKIT_POWER_SLEEP, RTKIT_ASLEEP, "IOP sleep");
+}
+
+/* Quiesces the coprocessor and waits until it is (m1n1's rtkit_quiesce()). */
+int coproc_rtkit_quiesce(struct coproc_rtkit *rtk)
+{
+    return rtkit_power_down(rtk, RTKIT_POWER_QUIESCED, RTKIT_QUIESCED, "IOP quiesce");
 }

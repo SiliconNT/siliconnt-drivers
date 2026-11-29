@@ -10,14 +10,15 @@
  *   - The caller fills a struct coproc_rtkit with zeros once, calls coproc_rtkit_bind(),
  *     and keeps it for as long as the device exists. Its contents are this layer's own.
  *   - coproc_rtkit_init() before each start; coproc_rtkit_boot() lets the coprocessor run
- *     and waits until it is up; coproc_rtkit_sleep() puts it to sleep and waits for that;
- *     coproc_rtkit_free() gives back the buffers it was given.
+ *     and waits until it is up; coproc_rtkit_sleep() puts it to sleep and
+ *     coproc_rtkit_quiesce() quiesces it, both waiting for that; coproc_rtkit_free() gives
+ *     back the buffers it was given.
  *   - The interrupt handler calls coproc_rtkit_drain(), or coproc_asc_discard() when no
  *     one will answer; coproc_rtkit_service() afterwards, outside the interrupt handler.
  *   - coproc_rtkit_start_ep() and coproc_rtkit_send() talk to the application endpoints.
  *
- * Only coproc_rtkit_boot() and coproc_rtkit_sleep() wait (coproc_env_wait()). The others
- * never wait, and may be called with the environment's lock held at any IRQL.
+ * Only coproc_rtkit_boot(), coproc_rtkit_sleep() and coproc_rtkit_quiesce() wait
+ * (coproc_env_wait()). The others never wait, and may be called with the environment's lock held at any IRQL.
  */
 
 #ifndef COPROC_RTKIT_H
@@ -33,13 +34,14 @@ enum rtkit_phase {
     RTKIT_WAIT_POWER_ON,  /* endpoints started, waiting for the IOP to report "on" */
     RTKIT_RUNNING,        /* booted; AP power "on" sent */
     RTKIT_WAIT_QUIESCED,  /* AP power "quiesced" sent */
-    RTKIT_WAIT_SLEEP,     /* IOP power "sleep" sent */
+    RTKIT_WAIT_IOP,       /* IOP power iop_target ("sleep" or "quiesced") sent */
+    RTKIT_QUIESCED,       /* IOP reported "quiesced" */
     RTKIT_ASLEEP,         /* IOP reported "sleep" */
     RTKIT_FAILED,         /* the coprocessor broke the protocol, or a reply could not be sent */
     RTKIT_CRASHED,        /* the coprocessor asked for a second crash log buffer */
 };
 
-/* How coproc_rtkit_boot() and coproc_rtkit_sleep() ended. */
+/* How coproc_rtkit_boot(), coproc_rtkit_sleep() and coproc_rtkit_quiesce() ended. */
 enum coproc_result {
     COPROC_OK = 0,
     COPROC_ERR_TIMEOUT, /* the coprocessor did not answer in time */
@@ -75,8 +77,8 @@ enum coproc_rtkit_given {
  * buffer    The coprocessor asked for buf->size bytes and named buf->iova, 0 when it named
  *           no address. The callback makes the buffer: sets buf->iova to the address the
  *           coprocessor uses and buf->dma.va to where the CPU reads it. Called only from
- *           coproc_rtkit_boot(), coproc_rtkit_sleep() and coproc_rtkit_service() told it
- *           may, so the callback may allocate.
+ *           coproc_rtkit_boot(), coproc_rtkit_sleep(), coproc_rtkit_quiesce() and
+ *           coproc_rtkit_service() told it may, so the callback may allocate.
  * unbuffer  Gives back a buffer that buffer made. Returns false when it could not undo all
  *           of it; the memory is given back all the same, with the coprocessor stopped.
  * recv      A message to an application endpoint (0x20 and up). Never waits. NULL for a
@@ -96,6 +98,7 @@ struct coproc_rtkit {
     bool booted; /* reached RTKIT_RUNNING since it was started */
     uint32_t iop_power;
     uint32_t ap_power;
+    uint32_t iop_target; /* what a sleep or quiesce sets IOP power to */
     uint32_t endpoints; /* system endpoints (0..31) in the endpoint map */
     struct coproc_rtkit_buffer buf[RTKIT_BUF_COUNT];
     uint32_t syslog_count, syslog_size;
@@ -117,6 +120,7 @@ void coproc_rtkit_bind(struct coproc_rtkit *rtk, struct coproc_env *env,
 void coproc_rtkit_init(struct coproc_rtkit *rtk);
 int coproc_rtkit_boot(struct coproc_rtkit *rtk);
 int coproc_rtkit_sleep(struct coproc_rtkit *rtk);
+int coproc_rtkit_quiesce(struct coproc_rtkit *rtk);
 bool coproc_rtkit_free(struct coproc_rtkit *rtk);
 
 uint32_t coproc_rtkit_drain(struct coproc_rtkit *rtk);

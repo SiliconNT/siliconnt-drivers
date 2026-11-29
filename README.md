@@ -9,11 +9,13 @@ the SiliconNT repository (`docs/design/`).
 |---|---|---|
 | `ans/` | Internal disk controller, `ACPI\SLNT0001` | Storport miniport. It starts the controller's coprocessor, shows every namespace to Windows as a disk, reads, writes, flushes and deallocates, and answers SCSI and NVMe pass-through requests as Windows's own NVMe driver does. After a command times out, it brings the controller down and up again. For a crash dump, a second copy of the driver brings the controller down and up again by polling and writes through it. Hibernation is not supported. |
 
+`coproc/` is not a driver. It holds the code that the drivers share for Apple's coprocessors: the control register and mailbox (`asc.c`) and the RTKit protocol (`rtkit.c`), rewritten from m1n1 v1.9.9's MIT files (`LICENSE.m1n1`). It is plain C with no operating system in it. Each driver, and the firmware, implements `coproc_env.h` for it. The caller makes the buffers the coprocessor asks for and talks to the coprocessor's application endpoints (`rtkit.h`).
+
 `ans/` in more detail:
 
 | Path | What |
 |---|---|
-| `ans/core/` | Everything that talks to the controller (coprocessor, mailbox, SART, NVMe queues, reset), rewritten from m1n1 v1.9.9's MIT files (`LICENSE.m1n1`). Plain C with no operating system in it: the same code runs in this driver and in the firmware. It sends any NVMe command its caller gives it. At a start it sends only what every owner needs; the caller adds its own admin commands before the I/O queues are made (`ans_config.before_queues`) and says what the start identifies again (`ans_config.identify`). `ans_takeover()` lets the crash dump's copy take over a core the other copy left anywhere. `ans_core.h` and `ans_env.h` are its interface. |
+| `ans/core/` | Everything that talks to the controller (SART, NVMe queues, reset; the coprocessor through `coproc/`), rewritten from m1n1 v1.9.9's MIT files (`LICENSE.m1n1`). Plain C with no operating system in it: the same code runs in this driver and in the firmware. It sends any NVMe command its caller gives it. At a start it sends only what every owner needs; the caller adds its own admin commands before the I/O queues are made (`ans_config.before_queues`) and says what the start identifies again (`ans_config.identify`). `ans_takeover()` lets the crash dump's copy take over a core the other copy left anywhere. `ans_core.h` is its interface; the environment implements `ans_env.h` and `coproc/coproc_env.h`. |
 | `ans/miniport.c` | Storport's entry points, the commands Windows's own NVMe driver sends at every start, the worker that runs admin commands and recovers the controller, and the crash dump's copy. |
 | `ans/env_storport.c` | The core's environment on Windows (registers, memory for the device, waiting, the log). |
 | `ans/scsi.c` | What each namespace's disk answers to SCSI commands, as `stornvme.sys` answers. |

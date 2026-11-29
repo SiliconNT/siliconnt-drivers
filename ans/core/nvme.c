@@ -407,8 +407,11 @@ static int ans_wait(struct ans_core *core, ans_cond_fn *cond, uint32_t timeout_u
     return ans_wait_or_cancel(core, cond, timeout_us, what, false);
 }
 
-/* The core's result for how coproc_rtkit_boot() or coproc_rtkit_sleep() ended. */
-static int rtkit_result(struct ans_core *core, int r)
+/*
+ * The core's result for how coproc_rtkit_boot() ended. A crash needs nothing more here:
+ * ans_teardown() reads it from the coprocessor layer and leaves the core ANS_CRASHED.
+ */
+static int rtkit_result(int r)
 {
     switch (r) {
         case COPROC_OK:
@@ -416,7 +419,6 @@ static int rtkit_result(struct ans_core *core, int r)
         case COPROC_ERR_TIMEOUT:
             return ANS_ERR_TIMEOUT;
         case COPROC_ERR_CRASHED:
-            core->state = ANS_CRASHED;
             return ANS_ERR_CRASHED;
         default: /* COPROC_ERR_FAILED */
             return ANS_ERR_DEVICE;
@@ -773,7 +775,7 @@ static int start_steps(struct ans_core *core)
     }
 
     core->hw = ANS_HW_CPU_RUN;
-    r = rtkit_result(core, coproc_rtkit_boot(&core->rtkit));
+    r = rtkit_result(coproc_rtkit_boot(&core->rtkit));
     if (r)
         return r;
     core->hw = ANS_HW_RTKIT;
@@ -905,7 +907,7 @@ static void ans_teardown(struct ans_core *core)
     }
     /* asked for already: only waited for (a core taken over half way through a stop) */
     if (core->hw >= ANS_HW_RTKIT && !rtkit_crashed(core) && core->rtkit.phase != RTKIT_ASLEEP &&
-        rtkit_result(core, coproc_rtkit_sleep(&core->rtkit)))
+        coproc_rtkit_sleep(&core->rtkit) != COPROC_OK)
         clean = false;
     if (core->hw >= ANS_HW_CPU_RUN) {
         /* R47: a coprocessor stopped while it runs does not answer again in this boot */

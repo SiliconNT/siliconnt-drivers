@@ -185,6 +185,7 @@ static void rtkit_handle_buffer_request(struct coproc_rtkit *rtk, uint8_t ep, ui
         rtk->phase = RTKIT_FAILED;
         return;
     }
+    /* from here on coproc_rtkit_free() gives it back, also when the conversation fails */
     bfr->held = true;
     if (given == COPROC_RTKIT_SILENT)
         return;
@@ -192,17 +193,14 @@ static void rtkit_handle_buffer_request(struct coproc_rtkit *rtk, uint8_t ep, ui
     if (bfr->iova & ~MSG_BUFFER_REQUEST_IOVA) {
         rtkit_log(rtk, "buffer at %016llx is out of the coprocessor's reach",
                   (unsigned long long)bfr->iova);
-        rtkit_free_buffer(rtk, bfr);
         rtk->phase = RTKIT_FAILED;
         return;
     }
     uint64_t reply = FIELD_PREP(MGMT_TYPE, MSG_BUFFER_REQUEST);
     reply |= FIELD_PREP(MSG_BUFFER_REQUEST_SIZE, n_4kpages);
     reply |= FIELD_PREP(MSG_BUFFER_REQUEST_IOVA, bfr->iova);
-    if (!rtkit_send(rtk, ep, reply)) {
-        rtkit_free_buffer(rtk, bfr);
+    if (!rtkit_send(rtk, ep, reply))
         rtkit_fail(rtk, "unable to send buffer reply");
-    }
 }
 
 /* Logs what the coprocessor wrote into its crash log buffer. */

@@ -333,8 +333,9 @@ static void test_dart(void)
     mtp_dapf_decode(entry, &e);
     CHECK(e.start == 0x38828c000 && e.end == 0x38828c06f && e.r20 == 1 && e.r4 == 0 &&
           e.r0 == 0x31);
-    CHECK(mtp_pt_layout(0x60000, &l) && l.l2_tables == 1 && l.buf_offset == 0x8000 &&
-          l.buf_size == 0x58000);
+    /* the 1 MiB the firmware keeps (docs/design/firmware.md) */
+    CHECK(mtp_pt_layout(0x100000, &l) && l.l2_tables == 1 && l.buf_offset == 0x8000 &&
+          l.buf_size == 0xf8000);
     CHECK(!mtp_pt_layout(0x6000, &l) && !mtp_pt_layout(0x8000, &l));
     CHECK(mtp_pt_l1_index(MTP_IOVA_BASE) == 0 && mtp_pt_l2_index(MTP_IOVA_BASE) == 2);
     CHECK(mtp_pt_l1_index(0x2000000) == 1 && mtp_pt_l2_index(0x2000000) == 0);

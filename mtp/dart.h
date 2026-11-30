@@ -9,8 +9,9 @@
  * The driver builds the page tables of the MTP's stream in "mtp-buffers", the memory the
  * firmware keeps for the MTP, and maps only that memory (SiliconNT
  * docs/design/keyboard-trackpad.md): the tables at its start, then the buffers, which the
- * MTP reaches from device address MTP_IOVA_BASE on. Three levels as m1n1 sets them: the
- * stream's TTBR, a level-1 table and level-2 tables of 2048 entries each, 16 KiB pages.
+ * MTP reaches from device address MTP_IOVA_BASE on. Two levels of tables as m1n1 sets them:
+ * the stream's TTBR points at a level-1 table, which points at level-2 tables, 2048 entries
+ * each, 16 KiB pages.
  *
  * Only the MTP's stream is turned on; the others stay as iBoot left them, and "remap" of
  * the device tree is not applied.

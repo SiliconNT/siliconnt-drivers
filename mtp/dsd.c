@@ -15,14 +15,12 @@ static const char *const range_names[MTP_RGN_COUNT] = {
 static const char *const line_names[MTP_LINE_COUNT] = {"mtp-2", "dart-mtp-0",
                                                        "dockchannel-mtp-0"};
 
-/* Whether the string key ends in "/reg". */
+/* Whether the string key ends in "/reg" (and its NUL). */
 static bool ends_with_reg(const struct coproc_dsd_value *key)
 {
     static const char tail[] = "/reg";
-    uint32_t n = key->len, t = sizeof(tail) - 1;
+    uint32_t n = key->len, t = sizeof(tail);
 
-    if (n && key->data[n - 1] == 0)
-        n--;
     if (n <= t)
         return false;
     for (uint32_t i = 0; i < t; i++) {
@@ -35,7 +33,7 @@ static bool ends_with_reg(const struct coproc_dsd_value *key)
 /* The stream: the value of the one key ending in "/reg". */
 static enum coproc_dsd_result find_stream(const void *buf, uint32_t len, uint32_t *stream)
 {
-    struct coproc_dsd_props props;
+    struct coproc_dsd_args props;
     struct coproc_dsd_value key, value, found = {0};
     uint32_t count = 0;
     uint64_t v;
@@ -74,15 +72,20 @@ static enum coproc_dsd_result find_names(const void *buf, uint32_t len, const ch
 static enum coproc_dsd_result find_dapf(const void *buf, uint32_t len, struct mtp_dsd *dsd)
 {
     struct coproc_dsd_value value;
-    uint32_t words = 0;
+    uint32_t *w = &dsd->dapf[0][0];
+    uint32_t cap = MTP_DAPF_MAX_ENTRIES * MTP_DAPF_WORDS, words = 0;
     enum coproc_dsd_result r = coproc_dsd_get(buf, len, DAPF_KEY, &value);
 
     if (!r)
-        r = coproc_dsd_words(&value, &dsd->dapf[0][0], MTP_DAPF_MAX_ENTRIES * MTP_DAPF_WORDS,
-                             &words);
-    if (!r && coproc_dsd_get(buf, len, DAPF_KEY1, &value) == COPROC_DSD_OK)
-        r = coproc_dsd_words(&value, &dsd->dapf[0][0], MTP_DAPF_MAX_ENTRIES * MTP_DAPF_WORDS,
-                             &words);
+        r = coproc_dsd_words(&value, w, cap, &words);
+    if (r)
+        return r;
+    /* the second part is there only when the table is longer than 255 words */
+    r = coproc_dsd_get(buf, len, DAPF_KEY1, &value);
+    if (r == COPROC_DSD_OK)
+        r = coproc_dsd_words(&value, w, cap, &words);
+    else if (r == COPROC_DSD_MISSING)
+        r = COPROC_DSD_OK;
     if (r)
         return r;
     if (words == 0 || words % MTP_DAPF_WORDS)

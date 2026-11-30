@@ -7,8 +7,14 @@
 #include "mtp.h"
 
 #define MTP_ANSWER_MS 1000 /* as Linux's COMMAND_TIMEOUT_MS */
+/*
+ * How long a packet waits for room in the DockChannel's send FIFO. A bound of our own: the
+ * FIFO holds 2048 bytes and had all of them free whenever labs R42, R43 and R46 read it, and
+ * a command packet is at most 64 bytes.
+ */
+#define MTP_TX_ROOM_MS 1000
 
-/* Writes a packet into the DockChannel, waiting for room up to MTP_ANSWER_MS. */
+/* Writes a packet into the DockChannel, waiting for room up to MTP_TX_ROOM_MS. */
 static bool send_bytes(PMTP_DEVICE d, const uint8_t *p, size_t len)
 {
     LARGE_INTEGER ms;
@@ -21,7 +27,7 @@ static bool send_bytes(PMTP_DEVICE d, const uint8_t *p, size_t len)
         len -= n;
         if (len == 0)
             return true;
-        if (t == MTP_ANSWER_MS)
+        if (t == MTP_TX_ROOM_MS)
             return false;
         KeDelayExecutionThread(KernelMode, FALSE, &ms);
     }

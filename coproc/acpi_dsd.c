@@ -24,7 +24,7 @@ static uint32_t rd32(const uint8_t *p)
 }
 
 /* Takes the next argument off a run of them; false when it would run past the end. */
-static bool next_arg(struct coproc_dsd_props *a, struct coproc_dsd_value *out)
+static bool next_arg(struct coproc_dsd_args *a, struct coproc_dsd_value *out)
 {
     size_t room = (size_t)(a->end - a->p);
     uint32_t len, size;
@@ -43,7 +43,7 @@ static bool next_arg(struct coproc_dsd_props *a, struct coproc_dsd_value *out)
 }
 
 /* The elements of a package, as a run of arguments. */
-static void elements(const struct coproc_dsd_value *package, struct coproc_dsd_props *list)
+static void elements(const struct coproc_dsd_value *package, struct coproc_dsd_args *list)
 {
     list->p = package->data;
     list->end = package->data + package->len;
@@ -61,10 +61,10 @@ static bool is_properties_uuid(const struct coproc_dsd_value *a)
 }
 
 enum coproc_dsd_result coproc_dsd_props(const void *buf, uint32_t len,
-                                        struct coproc_dsd_props *props)
+                                        struct coproc_dsd_args *props)
 {
     const uint8_t *b = buf;
-    struct coproc_dsd_props top;
+    struct coproc_dsd_args top;
     struct coproc_dsd_value uuid, package;
     uint32_t total;
 
@@ -88,10 +88,10 @@ enum coproc_dsd_result coproc_dsd_props(const void *buf, uint32_t len,
     return COPROC_DSD_NO_UUID;
 }
 
-enum coproc_dsd_result coproc_dsd_next(struct coproc_dsd_props *props, struct coproc_dsd_value *key,
+enum coproc_dsd_result coproc_dsd_next(struct coproc_dsd_args *props, struct coproc_dsd_value *key,
                                        struct coproc_dsd_value *value)
 {
-    struct coproc_dsd_props pair;
+    struct coproc_dsd_args pair;
     struct coproc_dsd_value prop;
 
     if (props->p >= props->end)
@@ -110,7 +110,7 @@ enum coproc_dsd_result coproc_dsd_next(struct coproc_dsd_props *props, struct co
 enum coproc_dsd_result coproc_dsd_get(const void *buf, uint32_t len, const char *key,
                                       struct coproc_dsd_value *value)
 {
-    struct coproc_dsd_props props;
+    struct coproc_dsd_args props;
     struct coproc_dsd_value k;
     enum coproc_dsd_result r = coproc_dsd_props(buf, len, &props);
 
@@ -132,8 +132,8 @@ bool coproc_dsd_is(const struct coproc_dsd_value *v, const char *s)
         if (i >= v->len || v->data[i] != (uint8_t)s[i])
             return false;
     }
-    /* the rest is the terminating NUL, if anything */
-    return i == v->len || (i + 1 == v->len && v->data[i] == 0);
+    /* then the string's NUL */
+    return i + 1 == v->len && v->data[i] == 0;
 }
 
 bool coproc_dsd_integer(const struct coproc_dsd_value *v, uint64_t *out)
@@ -149,7 +149,7 @@ bool coproc_dsd_integer(const struct coproc_dsd_value *v, uint64_t *out)
 enum coproc_dsd_result coproc_dsd_find_name(const struct coproc_dsd_value *names,
                                             const char *name, uint32_t *at)
 {
-    struct coproc_dsd_props list;
+    struct coproc_dsd_args list;
     struct coproc_dsd_value s;
 
     if (names->type != COPROC_DSD_PACKAGE)
@@ -169,7 +169,7 @@ enum coproc_dsd_result coproc_dsd_find_name(const struct coproc_dsd_value *names
 enum coproc_dsd_result coproc_dsd_words(const struct coproc_dsd_value *v, uint32_t *w,
                                         uint32_t cap, uint32_t *n)
 {
-    struct coproc_dsd_props list;
+    struct coproc_dsd_args list;
     struct coproc_dsd_value e;
     uint64_t x;
 

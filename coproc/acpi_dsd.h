@@ -52,18 +52,21 @@ struct coproc_dsd_value {
     const uint8_t *data;
 };
 
-/* The properties not yet taken. */
-struct coproc_dsd_props {
+/*
+ * The arguments not yet taken off a run of them: the top-level arguments, the properties of
+ * the Device Properties UUID, or the elements of one package.
+ */
+struct coproc_dsd_args {
     const uint8_t *p;
     const uint8_t *end;
 };
 
 /* Finds the properties in the len bytes at buf. */
 enum coproc_dsd_result coproc_dsd_props(const void *buf, uint32_t len,
-                                        struct coproc_dsd_props *props);
+                                        struct coproc_dsd_args *props);
 
 /* Takes the next property: COPROC_DSD_OK, or COPROC_DSD_END after the last. */
-enum coproc_dsd_result coproc_dsd_next(struct coproc_dsd_props *props, struct coproc_dsd_value *key,
+enum coproc_dsd_result coproc_dsd_next(struct coproc_dsd_args *props, struct coproc_dsd_value *key,
                                        struct coproc_dsd_value *value);
 
 /* The value of the property key; COPROC_DSD_MISSING when there is none. */

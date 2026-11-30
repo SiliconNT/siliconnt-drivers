@@ -118,9 +118,9 @@ Builds and runs the host test of the miniport's SCSI layer, protocol requests, r
 filter, `_DSD` parser and formatter (`out\test\host_test.exe`) with the EWDK's compiler
 (x64, AddressSanitizer). The test prints one line per test and a summary; the script
 ends with `Host test passed`. The core (`ans/core/`) talks to the hardware and has no
-host test: it is tested on a Mac. The same script builds and runs the SMC driver's host
-test (`out\test\smc_host_test.exe`) and the MTP driver's (`out\test\mtp_host_test.exe`),
-which test only the parts that do not touch the hardware.
+host test: it is tested on a Mac. The same script builds and runs the MTP driver's host
+test (`out\test\mtp_host_test.exe`), which tests only the parts that do not touch the
+hardware. The SMC driver has no host test.
 
 ## The `ans` log
 

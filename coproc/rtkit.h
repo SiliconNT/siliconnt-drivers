@@ -13,12 +13,17 @@
  *     and waits until it is up; coproc_rtkit_sleep() puts it to sleep and
  *     coproc_rtkit_quiesce() quiesces it, both waiting for that; coproc_rtkit_free() gives
  *     back the buffers it was given.
+ *   - A coprocessor that keeps running while its driver is away (SiliconNT findings/0189):
+ *     coproc_rtkit_idle() sets AP power to IDLE and waits for that; the next driver, with
+ *     no state of the last one, calls coproc_rtkit_init() and coproc_rtkit_adopt(), which
+ *     sets AP power back to ON. The buffers stay where the last driver put them.
  *   - The interrupt handler calls coproc_rtkit_drain(), or coproc_asc_discard() when no
  *     one will answer; coproc_rtkit_service() afterwards, outside the interrupt handler.
  *   - coproc_rtkit_start_ep() and coproc_rtkit_send() talk to the application endpoints.
  *
- * Only coproc_rtkit_boot(), coproc_rtkit_sleep() and coproc_rtkit_quiesce() wait
- * (coproc_env_wait()). The others never wait, and may be called with the environment's lock held at any IRQL.
+ * Only coproc_rtkit_boot(), coproc_rtkit_sleep(), coproc_rtkit_quiesce(),
+ * coproc_rtkit_idle() and coproc_rtkit_adopt() wait (coproc_env_wait()). The others never
+ * wait, and may be called with the environment's lock held at any IRQL.
  */
 
 #ifndef COPROC_RTKIT_H
@@ -32,7 +37,10 @@ enum rtkit_phase {
     RTKIT_WAIT_HELLO,     /* woken up, waiting for HELLO */
     RTKIT_WAIT_EPMAP,     /* HELLO answered, receiving the endpoint map */
     RTKIT_WAIT_POWER_ON,  /* endpoints started, waiting for the IOP to report "on" */
+    RTKIT_WAIT_AP_ON,     /* taking over a running coprocessor: AP power "on" sent */
     RTKIT_RUNNING,        /* booted; AP power "on" sent */
+    RTKIT_WAIT_AP_IDLE,   /* AP power "idle" sent */
+    RTKIT_AP_IDLE,        /* the coprocessor reported AP power "idle"; it keeps running */
     RTKIT_WAIT_QUIESCED,  /* AP power "quiesced" sent */
     RTKIT_WAIT_IOP,       /* IOP power iop_target ("sleep" or "quiesced") sent */
     RTKIT_QUIESCED,       /* IOP reported "quiesced" */
@@ -54,6 +62,7 @@ enum rtkit_buf {
     RTKIT_BUF_CRASHLOG = 0,
     RTKIT_BUF_SYSLOG,
     RTKIT_BUF_IOREPORT,
+    RTKIT_BUF_OSLOG,
     RTKIT_BUF_COUNT
 };
 
@@ -121,6 +130,8 @@ void coproc_rtkit_init(struct coproc_rtkit *rtk);
 int coproc_rtkit_boot(struct coproc_rtkit *rtk);
 int coproc_rtkit_sleep(struct coproc_rtkit *rtk);
 int coproc_rtkit_quiesce(struct coproc_rtkit *rtk);
+int coproc_rtkit_idle(struct coproc_rtkit *rtk);
+int coproc_rtkit_adopt(struct coproc_rtkit *rtk);
 bool coproc_rtkit_free(struct coproc_rtkit *rtk);
 
 uint32_t coproc_rtkit_drain(struct coproc_rtkit *rtk);

@@ -4,7 +4,8 @@
  * Changed for SiliconNT: no device tree, buffers made by the caller's callbacks, and boot
  * and shutdown are steps of a state machine driven by the messages, so the messages can be
  * taken from an interrupt handler and answered later. What m1n1 does: SiliconNT
- * findings/0072.
+ * findings/0072. Added: the oslog endpoint's buffer and flush messages, and AP power IDLE
+ * and back to ON for a coprocessor that keeps running while its driver is away.
  */
 
 #include "rtkit.h"
@@ -30,6 +31,18 @@
 #define MSG_SYSLOG_INIT_ENTRYSIZE GENMASK(39, 24)
 #define MSG_SYSLOG_INIT_COUNT     GENMASK(15, 0)
 #define MSG_SYSLOG_LOG            5
+
+/*
+ * The oslog endpoint's messages, laid out otherwise: the type in the top byte. Fields of
+ * the buffer request as Linux reads them (AsahiLinux/linux asahi-wip 201be96df565
+ * drivers/soc/apple/rtkit.c lines 69-72, 267-307): size in bytes, address in 4 KiB pages.
+ * Type 2 says how far the coprocessor has written its log (SiliconNT findings/0189).
+ */
+#define OSLOG_TYPE           GENMASK(63, 56)
+#define OSLOG_BUFFER_REQUEST 1
+#define OSLOG_FLUSH          2
+#define OSLOG_SIZE           GENMASK(55, 36)
+#define OSLOG_IOVA           GENMASK(35, 0)
 
 #define MGMT_MSG_HELLO        1
 #define MGMT_MSG_HELLO_ACK    2
@@ -67,6 +80,7 @@ enum rtkit_power_state {
     RTKIT_POWER_SLEEP = 0x01,
     RTKIT_POWER_QUIESCED = 0x10,
     RTKIT_POWER_ON = 0x20,
+    RTKIT_POWER_IDLE = 0x201, /* AP only: asleep, keeps running (findings/0188, 0189) */
     RTKIT_POWER_INIT = 0x220,
 };
 
@@ -156,38 +170,51 @@ static void rtkit_refuse(struct coproc_rtkit *rtk, uint8_t ep, const char *why)
     rtk->phase = RTKIT_FAILED;
 }
 
-static void rtkit_handle_buffer_request(struct coproc_rtkit *rtk, uint8_t ep, uint64_t msg0,
-                                        struct coproc_rtkit_buffer *bfr, bool can_buffer)
+/*
+ * Has the caller make a buffer of size bytes (rounded up to 16 KiB) at iova, 0 for
+ * anywhere. Returns what the callback did; COPROC_RTKIT_REFUSED also when it was not asked.
+ */
+static enum coproc_rtkit_given rtkit_take_buffer(struct coproc_rtkit *rtk, uint8_t ep,
+                                                 struct coproc_rtkit_buffer *bfr, uint64_t size,
+                                                 uint64_t iova, bool can_buffer)
 {
-    uint64_t n_4kpages = FIELD_GET(MSG_BUFFER_REQUEST_SIZE, msg0);
-    uint64_t sz = ALIGN_UP(n_4kpages << 12, 0x4000ull);
+    uint64_t sz = ALIGN_UP(size, 0x4000ull);
 
     if (bfr->held) {
         rtkit_refuse(rtk, ep, "asked for a second buffer");
-        return;
+        return COPROC_RTKIT_REFUSED;
     }
     if (!can_buffer) {
         rtkit_log(rtk, "ep 0x%x asked for a buffer of 0x%llx bytes", ep, (unsigned long long)sz);
         rtkit_refuse(rtk, ep, "a buffer while running");
-        return;
+        return COPROC_RTKIT_REFUSED;
     }
-    if (n_4kpages == 0) {
+    if (size == 0) {
         rtkit_fail(rtk, "buffer request of size 0");
-        return;
+        return COPROC_RTKIT_REFUSED;
     }
 
     bfr->size = (size_t)sz;
-    bfr->iova = FIELD_GET(MSG_BUFFER_REQUEST_IOVA, msg0);
+    bfr->iova = iova;
     enum coproc_rtkit_given given = rtk->ops->buffer(rtk->ctx, bfr);
     if (given == COPROC_RTKIT_REFUSED) {
         rtkit_log(rtk, "ep 0x%x: no buffer of 0x%llx bytes at %016llx", ep,
-                  (unsigned long long)sz, (unsigned long long)bfr->iova);
+                  (unsigned long long)sz, (unsigned long long)iova);
         rtk->phase = RTKIT_FAILED;
-        return;
+        return COPROC_RTKIT_REFUSED;
     }
     /* from here on coproc_rtkit_free() gives it back, also when the conversation fails */
     bfr->held = true;
-    if (given == COPROC_RTKIT_SILENT)
+    return given;
+}
+
+static void rtkit_handle_buffer_request(struct coproc_rtkit *rtk, uint8_t ep, uint64_t msg0,
+                                        struct coproc_rtkit_buffer *bfr, bool can_buffer)
+{
+    uint64_t n_4kpages = FIELD_GET(MSG_BUFFER_REQUEST_SIZE, msg0);
+
+    if (rtkit_take_buffer(rtk, ep, bfr, n_4kpages << 12, FIELD_GET(MSG_BUFFER_REQUEST_IOVA, msg0),
+                          can_buffer) != COPROC_RTKIT_TELL)
         return;
 
     if (bfr->iova & ~MSG_BUFFER_REQUEST_IOVA) {
@@ -201,6 +228,45 @@ static void rtkit_handle_buffer_request(struct coproc_rtkit *rtk, uint8_t ep, ui
     reply |= FIELD_PREP(MSG_BUFFER_REQUEST_IOVA, bfr->iova);
     if (!rtkit_send(rtk, ep, reply))
         rtkit_fail(rtk, "unable to send buffer reply");
+}
+
+/*
+ * The oslog endpoint: a buffer request is answered as the other buffers are. A flush, "the
+ * log is written up to here", is answered with the message itself, as macOS does: left
+ * unanswered, the coprocessor sends no more of them and, once AP power leaves ON, waits
+ * for the answer and does not take the AP power state (findings/0189).
+ */
+static void rtkit_handle_oslog(struct coproc_rtkit *rtk, const struct asc_message *msg,
+                               bool can_buffer)
+{
+    struct coproc_rtkit_buffer *bfr = &rtk->buf[RTKIT_BUF_OSLOG];
+
+    switch (FIELD_GET(OSLOG_TYPE, msg->msg0)) {
+        case OSLOG_BUFFER_REQUEST:
+            if (rtkit_take_buffer(rtk, RTKIT_EP_OSLOG, bfr, FIELD_GET(OSLOG_SIZE, msg->msg0),
+                                  FIELD_GET(OSLOG_IOVA, msg->msg0) << 12,
+                                  can_buffer) != COPROC_RTKIT_TELL)
+                return;
+            if ((bfr->iova & 0xfff) || ((bfr->iova >> 12) & ~OSLOG_IOVA)) {
+                rtkit_log(rtk, "oslog buffer at %016llx is out of the coprocessor's reach",
+                          (unsigned long long)bfr->iova);
+                rtk->phase = RTKIT_FAILED;
+                return;
+            }
+            if (!rtkit_send(rtk, RTKIT_EP_OSLOG,
+                            FIELD_PREP(OSLOG_TYPE, OSLOG_BUFFER_REQUEST) |
+                                FIELD_PREP(OSLOG_SIZE, bfr->size) |
+                                FIELD_PREP(OSLOG_IOVA, bfr->iova >> 12)))
+                rtkit_fail(rtk, "unable to send oslog buffer reply");
+            break;
+        case OSLOG_FLUSH:
+            if (!coproc_asc_send(&rtk->asc, msg))
+                rtkit_fail(rtk, "unable to answer oslog flush");
+            break;
+        default:
+            rtk->ignored++;
+            rtkit_log(rtk, "unknown oslog message %llx", (unsigned long long)msg->msg0);
+    }
 }
 
 /* Logs what the coprocessor wrote into its crash log buffer. */
@@ -391,7 +457,13 @@ static void rtkit_handle_mgmt(struct coproc_rtkit *rtk, const struct asc_message
             break;
         case MGMT_MSG_AP_PWR_STATE_ACK:
             rtk->ap_power = (uint32_t)FIELD_GET(MGMT_PWR_STATE, msg->msg0);
-            if (rtk->phase == RTKIT_WAIT_QUIESCED && rtk->ap_power == RTKIT_POWER_QUIESCED) {
+            if (rtk->phase == RTKIT_WAIT_AP_ON && rtk->ap_power == RTKIT_POWER_ON) {
+                rtk->phase = RTKIT_RUNNING;
+                rtk->booted = true;
+            } else if (rtk->phase == RTKIT_WAIT_AP_IDLE && rtk->ap_power == RTKIT_POWER_IDLE) {
+                rtk->phase = RTKIT_AP_IDLE;
+            } else if (rtk->phase == RTKIT_WAIT_QUIESCED &&
+                       rtk->ap_power == RTKIT_POWER_QUIESCED) {
                 if (!rtkit_send(rtk, RTKIT_EP_MGMT,
                                 FIELD_PREP(MGMT_TYPE, MGMT_MSG_IOP_PWR_STATE) |
                                     FIELD_PREP(MGMT_PWR_STATE, rtk->iop_target))) {
@@ -469,8 +541,7 @@ static void rtkit_handle_system(struct coproc_rtkit *rtk, const struct asc_messa
             }
             break;
         case RTKIT_EP_OSLOG:
-            rtk->ignored++;
-            rtkit_log(rtk, "unknown oslog message %llx", (unsigned long long)msg->msg0);
+            rtkit_handle_oslog(rtk, msg, can_buffer);
             break;
         default:
             rtk->ignored++;
@@ -645,4 +716,40 @@ int coproc_rtkit_sleep(struct coproc_rtkit *rtk)
 int coproc_rtkit_quiesce(struct coproc_rtkit *rtk)
 {
     return rtkit_power_down(rtk, RTKIT_POWER_QUIESCED, RTKIT_QUIESCED, "IOP quiesce");
+}
+
+/* Sets AP power to state and waits until the coprocessor reports it, which is phase done. */
+static int rtkit_set_ap(struct coproc_rtkit *rtk, uint32_t state, enum rtkit_phase wait,
+                        enum rtkit_phase done, const char *what)
+{
+    rtk->phase = wait;
+    if (!rtkit_send(rtk, RTKIT_EP_MGMT,
+                    FIELD_PREP(MGMT_TYPE, MGMT_MSG_AP_PWR_STATE) |
+                        FIELD_PREP(MGMT_PWR_STATE, state))) {
+        rtkit_fail(rtk, "unable to send AP power message");
+        return COPROC_ERR_FAILED;
+    }
+    return rtkit_wait(rtk, done, what);
+}
+
+/*
+ * AP power to IDLE, as macOS does for system sleep: the coprocessor keeps running and
+ * keeps using its buffers; IOP power, the CPU and the DART stay as they are
+ * (findings/0188, 0189).
+ */
+int coproc_rtkit_idle(struct coproc_rtkit *rtk)
+{
+    if (rtk->phase != RTKIT_RUNNING)
+        return COPROC_ERR_FAILED;
+    return rtkit_set_ap(rtk, RTKIT_POWER_IDLE, RTKIT_WAIT_AP_IDLE, RTKIT_AP_IDLE, "AP idle");
+}
+
+/*
+ * Takes over a coprocessor that coproc_rtkit_idle() left running: no wakeup, no handshake,
+ * AP power back to ON (findings/0189). Only then: the MTP's firmware stops when told the
+ * AP power state it is in already (findings/0188).
+ */
+int coproc_rtkit_adopt(struct coproc_rtkit *rtk)
+{
+    return rtkit_set_ap(rtk, RTKIT_POWER_ON, RTKIT_WAIT_AP_ON, RTKIT_RUNNING, "AP on");
 }

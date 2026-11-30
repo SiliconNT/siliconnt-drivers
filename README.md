@@ -9,6 +9,7 @@ the SiliconNT repository (`docs/design/`).
 |---|---|---|
 | `ans/` | Internal disk controller, `ACPI\SLNT0001` | Storport miniport. It starts the controller's coprocessor, shows every namespace to Windows as a disk, reads, writes, flushes and deallocates, and answers SCSI and NVMe pass-through requests as Windows's own NVMe driver does. After a command times out, it brings the controller down and up again. For a crash dump, a second copy of the driver brings the controller down and up again by polling and writes through it. Hibernation is not supported. |
 | `smc/` | System Management Controller (SMC), `ACPI\SLNT0003` | KMDF function driver. It starts the SMC's coprocessor and quiesces it when the device stops, including at shutdown. Other kernel-mode drivers write SMC keys through its device interface (`smc_ioctl.h`). |
+| `mtp/` | Internal keyboard and trackpad, behind the MTP coprocessor, `ACPI\SLNT0002` | KMDF lower filter under Windows's `mshidkmdf`. It starts the MTP, or takes over an MTP that an earlier copy of the driver left running, and gives Windows one HID device: keyboard, consumer control, precision touchpad, its configuration, and a mouse. When the device stops, the MTP keeps running with its buffers. The trackpad needs two files from the boot disk and the SMC driver; without them only the keyboard works. |
 
 `coproc/` is not a driver. It holds the code that the drivers share for Apple's coprocessors: the control register and mailbox (`asc.c`) and the RTKit protocol (`rtkit.c`), rewritten from m1n1 v1.9.9's MIT files (`LICENSE.m1n1`). It is plain C with no operating system in it. Each driver, and the firmware, implements `coproc_env.h` for it. The caller makes the buffers the coprocessor asks for and talks to the coprocessor's application endpoints (`rtkit.h`).
 
@@ -25,6 +26,19 @@ the SiliconNT repository (`docs/design/`).
 | `ans/dsd.c` | Reads the ACPI node's `_DSD`: where the register ranges and interrupts the driver uses are, by their names, and `sart-version` and `nvme-secure-bar`. |
 | `ans/log.c`, `format.c` | The driver's log: a ring in the driver's own memory, readable without a debugger (see below). |
 | `ans/test/` | The host test of `scsi.c`, `protocol.c`, `resfilter.c`, `dsd.c` and `format.c`. |
+
+`mtp/` in more detail:
+
+| Path | What |
+|---|---|
+| `mtp/driver.c` | KMDF entry points: resources, interrupts, receiving packets, the start (cold or takeover) and the stop. A cold start writes each interface's number into the volatile registry key `Interfaces` under the device's hardware key; a takeover reads them back. |
+| `mtp/trackpad.c` | Brings the trackpad up at a cold start: `siliconnt-mtfw.bin` and `siliconnt-mtpower.bin` from `\SystemRoot\System32\drivers\`, the reset pin through the SMC driver, power method 2, then method 1, and the trackpad's size. |
+| `mtp/hidio.c` | The HID requests `mshidkmdf` passes down: descriptors, reads, feature reports, the keyboard's LEDs. |
+| `mtp/dart.c`, `dockchannel.c` | The MTP's DART and DAPF, rewritten from m1n1 v1.9.9's MIT files (`coproc/LICENSE.m1n1`), and its DockChannel. The page tables and every buffer the MTP gets are in `mtp-buffers`, memory the firmware keeps for the MTP. |
+| `mtp/proto.c`, `fwfile.c`, `dsd.c` | Packets on the DockChannel, the two trackpad files, and the ACPI node's `_DSD`. |
+| `mtp/hid/` | The translation into HID: the report descriptor, the keyboard and its Fn key, and the trackpad's frames as touchpad or mouse reports. |
+| `mtp/log.c` | The driver's log, the way the disk driver keeps its own (see below). |
+| `mtp/test/` | The host test of `dsd.c`, `proto.c`, `fwfile.c`, `dart.c` and `hid/`. |
 
 The drivers are test-signed. A machine runs them only with test signing turned on in its
 boot configuration; the SiliconNT boot disk does that.
@@ -64,7 +78,9 @@ powershell -ExecutionPolicy Bypass -File .\sign.ps1
 ```
 
 `build.ps1` builds `Release|ARM64` with the EWDK's MSBuild and checks each INF with
-`infverif /w`; `sign.ps1` signs each `.sys`, makes its catalog with `Inf2Cat`
+`infverif /w`. `mtp.inf` names Windows's own `mshidkmdf.sys` as the function driver and
+copies nothing of it, which `infverif /w` reports as error 2084; for `mtp.inf` that one
+error, and no other, is let through. `sign.ps1` signs each `.sys`, makes its catalog with `Inf2Cat`
 (`/os:10_GE_ARM64`) and signs the catalog. Both print the SHA-256 of what they made.
 `build.ps1` writes the commit into the driver (it shows in the driver's log), with
 `_dirty` after it when the working tree has changes: build packages that go onto a Mac
@@ -76,9 +92,11 @@ Output, all under `out\` (deleted and remade by every build):
 
 | Path | What |
 |---|---|
-| `out\ans\` | The driver package: `ans.sys` (signature embedded), `ans.inf`, `ans.cat` (signed) |
-| `out\siliconnt-test.cer` | The certificate the package is signed with |
-| `out\build\` | Intermediate files, `ans.pdb`, the MSBuild log |
+| `out\ans\` | The disk driver package: `ans.sys` (signature embedded), `ans.inf`, `ans.cat` (signed) |
+| `out\smc\` | The SMC driver package: `smc.sys`, `smc.inf`, `smc.cat`, likewise |
+| `out\mtp\` | The keyboard and trackpad driver package: `mtp.sys`, `mtp.inf`, `mtp.cat`, likewise |
+| `out\siliconnt-test.cer` | The certificate the packages are signed with |
+| `out\build\` | Intermediate files, the `.pdb` files, the MSBuild logs |
 
 To look at the result, with the EWDK mounted (here as `G:`):
 
@@ -99,7 +117,9 @@ Builds and runs the host test of the miniport's SCSI layer, protocol requests, r
 filter, `_DSD` parser and formatter (`out\test\host_test.exe`) with the EWDK's compiler
 (x64, AddressSanitizer). The test prints one line per test and a summary; the script
 ends with `Host test passed`. The core (`ans/core/`) talks to the hardware and has no
-host test: it is tested on a Mac.
+host test: it is tested on a Mac. The same script builds and runs the SMC driver's host
+test (`out\test\smc_host_test.exe`) and the MTP driver's (`out\test\mtp_host_test.exe`),
+which test only the parts that do not touch the hardware.
 
 ## The `ans` log
 
@@ -110,6 +130,13 @@ and a ring of text lines. The layout is at the top of `ans/log.h`. It is there t
 from a copy of the machine's physical memory taken after the guest is stopped; with a
 debugger it is `dx *ans!g_ans_log`, and each line also goes to the debugger. The log never
 holds the disk's serial number or anything read from the disk.
+
+## The `mtp` log
+
+`mtp.sys` keeps its log the same way, in pages that start with `SiliconNTmtpLog1`; the
+layout is at the top of `mtp/log.h`. The memory is taken when the driver loads and given
+back when it unloads, unless a start of the device failed meanwhile. With a debugger it
+is `dx *mtp!g_mtp_log`. The log never holds the keys typed or where the trackpad was touched.
 
 ## License
 

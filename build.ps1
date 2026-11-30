@@ -8,6 +8,10 @@
     infverif. WDK test signing and Inf2Cat are turned off in the projects; sign.ps1 does
     the signing.
 
+    mtp.inf names Windows's own mshidkmdf.sys as the function driver and copies nothing of
+    it; infverif /w reports that as error 2084. For mtp.inf that one error, and no other,
+    is let through.
+
     The disk driver's log names the build: the commit of this repository (12 hex digits),
     with "_dirty" appended when the working tree has changes. Without git it is left out.
     The time of the build (UTC) goes into the disk driver too: its crash dump copy compares
@@ -16,6 +20,7 @@
     Output (everything under out\ is generated and deleted at the start of each build):
       out\ans\ans.sys, out\ans\ans.inf    the unsigned disk driver package
       out\smc\smc.sys, out\smc\smc.inf    the unsigned SMC driver package
+      out\mtp\mtp.sys, out\mtp\mtp.inf    the unsigned keyboard and trackpad driver package
       out\build\                          intermediate files, .pdb and msbuild logs
 
 .PARAMETER IsoPath
@@ -33,7 +38,7 @@ Set-StrictMode -Version Latest
 $repo  = $PSScriptRoot
 $out   = Join-Path $repo 'out'
 $build = Join-Path $out 'build'
-$drivers = @('ans', 'smc')
+$drivers = @('ans', 'smc', 'mtp')
 
 if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
 New-Item -ItemType Directory -Path $build | Out-Null
@@ -73,7 +78,18 @@ exit /b %ERRORLEVEL%
         # The WDK's own InfVerif step does not run for this project type; check the INF
         # here against the Windows Driver requirements (/w).
         $infverif = Join-Path $root "Program Files\Windows Kits\10\Tools\$EwdkKitVersion\x64\infverif.exe"
-        Invoke-Checked $infverif @('/v', '/w', (Join-Path $out "$name\$name.inf"))
+        $inf = Join-Path $out "$name\$name.inf"
+        if ($name -ne 'mtp') {
+            Invoke-Checked $infverif @('/v', '/w', $inf)
+            continue
+        }
+        $report = & $infverif '/v' '/w' $inf 2>&1 | ForEach-Object { "$_" }
+        $report | Write-Host
+        $errors = @($report | Select-String -Pattern 'ERROR\((\d+)\)' -AllMatches |
+            ForEach-Object { $_.Matches } | ForEach-Object { $_.Groups[1].Value })
+        if ($LASTEXITCODE -ne 0 -and -not ($errors.Count -eq 1 -and $errors[0] -eq '2084')) {
+            throw "infverif /w on mtp.inf: errors $($errors -join ', '); only 2084 is let through"
+        }
     }
 }
 

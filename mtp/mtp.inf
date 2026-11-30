@@ -1,0 +1,75 @@
+;
+; mtp.inf - internal keyboard and trackpad of Apple silicon Macs with an MTP
+;
+; Device: ACPI\SLNT0002, the MTP0 node of the SiliconNT firmware.
+; Windows's mshidkmdf is the function driver; mtp.sys, a KMDF lower filter, owns the MTP
+; and answers the HID requests. mshidkmdf.sys comes with Windows: this INF names it as the
+; service and copies nothing, so infverif /w reports error 2084 for it (build.ps1).
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = HIDClass
+ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider    = %SiliconNT%
+CatalogFile = mtp.cat
+DriverVer   = 11/30/2026,0.1.0.0
+PnpLockdown = 1
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+mtp.sys = 1,,
+
+[DestinationDirs]
+Mtp_CopyFiles = 13 ; driver store, as ans.inf
+
+[Manufacturer]
+%SiliconNT% = SiliconNT,NTarm64.10.0...16299
+
+[SiliconNT.NTarm64.10.0...16299]
+%Mtp.DeviceDesc% = Mtp_Install, ACPI\SLNT0002
+
+[Mtp_Install.NT]
+CopyFiles = Mtp_CopyFiles
+
+[Mtp_CopyFiles]
+mtp.sys
+
+[Mtp_Install.NT.HW]
+AddReg = Mtp_Filter_AddReg
+
+[Mtp_Filter_AddReg]
+HKR,,"LowerFilters",0x00010000,"mtp" ; FLG_ADDREG_TYPE_MULTI_SZ
+
+[Mtp_Install.NT.Services]
+AddService = mshidkmdf, 0x00000002, Mshidkmdf_Service ; SPSVCINST_ASSOCSERVICE
+AddService = mtp,, Mtp_Service
+
+; As WinPE has the service registered already (findings/0080): installing rewrites it.
+[Mshidkmdf_Service]
+ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
+StartType      = 3 ; SERVICE_DEMAND_START
+ErrorControl   = 0 ; SERVICE_ERROR_IGNORE
+LoadOrderGroup = Base
+ServiceBinary  = %12%\mshidkmdf.sys
+
+[Mtp_Service]
+DisplayName   = %Mtp.ServiceDesc%
+ServiceType   = 1 ; SERVICE_KERNEL_DRIVER
+StartType     = 3 ; SERVICE_DEMAND_START
+ErrorControl  = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\mtp.sys
+
+[Mtp_Install.NT.Wdf]
+KmdfService = mtp, Mtp_Wdf
+
+[Mtp_Wdf]
+KmdfLibraryVersion = $KMDFVERSION$
+
+[Strings]
+SiliconNT       = "SiliconNT"
+DiskName        = "SiliconNT mtp driver disk"
+Mtp.DeviceDesc  = "Apple Internal Keyboard / Trackpad (SiliconNT)"
+Mtp.ServiceDesc = "SiliconNT Apple MTP keyboard and trackpad filter"

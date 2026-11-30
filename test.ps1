@@ -10,12 +10,16 @@
                  parser and log formatter (ans\scsi.c, protocol.c, resfilter.c, dsd.c,
                  format.c)
       smc\test   the SMC driver's _DSD lookup and messages (smc\dsd.c, proto.c)
+      mtp\test   the MTP driver's _DSD, packets, trackpad files, DAPF entries and page
+                 tables, and its translation to HID (mtp\dsd.c, proto.c, fwfile.c, dart.c,
+                 hid\*.c)
     Nothing else is installed or used.
 
     Output (everything under out\test\ is generated and deleted at the start of each run):
       out\test\host_test.exe       the miniport's host test (host_test.exe <name> runs the
                                    tests whose name contains <name>)
       out\test\smc_host_test.exe   the SMC driver's host test
+      out\test\mtp_host_test.exe   the MTP driver's host test
 
 .PARAMETER IsoPath
     The EWDK ISO. Default: EWDK_ge_release_svc_prod1_26100_250904-1728.iso in Downloads.
@@ -37,10 +41,14 @@ $hexe = Join-Path $out 'host_test.exe'
 $smc  = Join-Path $repo 'smc'
 $sobj = Join-Path $out 'smc-obj'
 $sexe = Join-Path $out 'smc_host_test.exe'
+$mtp  = Join-Path $repo 'mtp'
+$mobj = Join-Path $out 'mtp-obj'
+$mexe = Join-Path $out 'mtp_host_test.exe'
 
 if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
 New-Item -ItemType Directory -Path $hobj | Out-Null
 New-Item -ItemType Directory -Path $sobj | Out-Null
+New-Item -ItemType Directory -Path $mobj | Out-Null
 
 Use-Ewdk $IsoPath {
     param($root)
@@ -61,6 +69,9 @@ cl /nologo /std:c11 /W4 /WX /O1 /Zi /fsanitize=address /I"$ans" /Fo"$hobj\\" /Fd
 echo === host test of the SMC driver's _DSD lookup and messages (x64, AddressSanitizer)
 cl /nologo /std:c11 /W4 /WX /O1 /Zi /fsanitize=address /Fo"$sobj\\" /Fd"$sobj\\" /Fe"$sexe" "$smc\dsd.c" "$smc\proto.c" "$smc\test\host_test.c" >"$sobj\cl.log" || (type "$sobj\cl.log" & exit /b 1)
 "$sexe" || exit /b 1
+echo === host test of the MTP driver's _DSD, packets, trackpad files, page tables and HID translation (x64, AddressSanitizer)
+cl /nologo /std:c11 /W4 /WX /O1 /Zi /fsanitize=address /Fo"$mobj\\" /Fd"$mobj\\" /Fe"$mexe" "$mtp\dsd.c" "$mtp\proto.c" "$mtp\fwfile.c" "$mtp\dart.c" "$mtp\hid\descriptor.c" "$mtp\hid\keyboard.c" "$mtp\hid\touchpad.c" "$mtp\test\host_test.c" >"$mobj\cl.log" || (type "$mobj\cl.log" & exit /b 1)
+"$mexe" || exit /b 1
 "@ | Set-Content -LiteralPath $cmdFile -Encoding Ascii
     Invoke-Checked 'cmd.exe' @('/d', '/c', $cmdFile)
 }

@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  mtp.sys and its INF, built with the EWDK (see ../build.ps1).
+  WDK test signing and Inf2Cat are off: ../sign.ps1 makes and signs the catalog.
+  The coprocessor layer (../coproc/) is compiled in from its sources.
+-->
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Release|ARM64">
+      <Configuration>Release</Configuration>
+      <Platform>ARM64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{3B8E5D21-6A47-4C0F-9E13-7D2A54C18F66}</ProjectGuid>
+    <RootNamespace>mtp</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0.26100.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <TargetVersion>Windows10</TargetVersion>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset>
+    <ConfigurationType>Driver</ConfigurationType>
+    <DriverType>KMDF</DriverType>
+    <DriverTargetPlatform>Universal</DriverTargetPlatform>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup>
+    <SignMode>Off</SignMode>
+    <EnableInf2cat>false</EnableInf2cat>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+    </ClCompile>
+    <Inf>
+      <!-- Keep the DriverVer written in mtp.inf instead of a build-time date and version. -->
+      <SpecifyDriverVerDirectiveDate>false</SpecifyDriverVerDirectiveDate>
+      <SpecifyDriverVerDirectiveVersion>false</SpecifyDriverVerDirectiveVersion>
+    </Inf>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="driver.c" />
+    <ClCompile Include="env_kmdf.c" />
+    <ClCompile Include="hidio.c" />
+    <ClCompile Include="trackpad.c" />
+    <ClCompile Include="log.c" />
+    <ClCompile Include="dsd.c" />
+    <ClCompile Include="proto.c" />
+    <ClCompile Include="fwfile.c" />
+    <ClCompile Include="dart.c" />
+    <ClCompile Include="dockchannel.c" />
+    <ClCompile Include="hid\descriptor.c" />
+    <ClCompile Include="hid\keyboard.c" />
+    <ClCompile Include="hid\touchpad.c" />
+    <ClCompile Include="..\coproc\asc.c" />
+    <ClCompile Include="..\coproc\rtkit.c" />
+    <Inf Include="mtp.inf" />
+    <FilesToPackage Include="$(TargetPath)" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

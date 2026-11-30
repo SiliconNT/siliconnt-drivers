@@ -159,7 +159,7 @@ bool coproc_rtkit_free(struct coproc_rtkit *rtk)
 
 /*
  * The coprocessor asks for a buffer: the caller makes it, and the coprocessor is told the
- * address unless it named its own memory. Only while it is being started or stopped
+ * address unless it named its own memory. Only where the caller said its callback may run
  * (can_buffer). A request that cannot be answered is counted and fails the conversation:
  * left unanswered, the coprocessor may hang.
  */
@@ -567,7 +567,8 @@ uint32_t coproc_rtkit_drain(struct coproc_rtkit *rtk)
 
 /*
  * Handles the messages waiting in the receive ring, in order, and sends the answers.
- * can_buffer is true only where the buffer callback may allocate. Never waits.
+ * can_buffer is true only where the buffer callback may run: where it may allocate, for a
+ * callback that allocates. Never waits.
  */
 void coproc_rtkit_service(struct coproc_rtkit *rtk, bool can_buffer)
 {

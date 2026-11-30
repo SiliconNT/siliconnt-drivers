@@ -87,7 +87,8 @@ enum coproc_rtkit_given {
  *           no address. The callback makes the buffer: sets buf->iova to the address the
  *           coprocessor uses and buf->dma.va to where the CPU reads it. Called only from
  *           coproc_rtkit_boot(), coproc_rtkit_sleep(), coproc_rtkit_quiesce() and
- *           coproc_rtkit_service() told it may, so the callback may allocate.
+ *           coproc_rtkit_service() told it may: the former wait, so there the callback may
+ *           allocate; the caller of coproc_rtkit_service() says whether it may run.
  * unbuffer  Gives back a buffer that buffer made. Returns false when it could not undo all
  *           of it; the memory is given back all the same, with the coprocessor stopped.
  * recv      A message to an application endpoint (0x20 and up). Never waits. NULL for a

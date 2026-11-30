@@ -3,11 +3,16 @@
  * smc.sys: owns the SMC (ACPI\SLNT0003) and writes its keys for other drivers
  * (smc_ioctl.h).
  *
+ * Before the interrupt is connected (EvtDeviceD0Entry), what is waiting in the mailbox is
+ * thrown away, as the SiliconNT m1n1's rtkit_boot() does: iBoot leaves the SMC running
+ * (SiliconNT findings/0067), and a message waiting when the line is connected keeps the line
+ * high from the moment it is connected (findings/0186).
+ *
  * Start (EvtDeviceD0EntryPostInterruptsEnabled), as m1n1 v1.9.9 src/smc.c smc_init()
- * does: RTKit wakes the SMC and boots it; the buffers it asks for are in its SRAM
- * ("smc-region"), and are taken as named, with no answer. Then endpoint 0x20 is started and
- * INITIALIZE sent; the answer is the address of the shared area, which must lie in
- * "smc-region". Stop (EvtDeviceD0ExitPreInterruptsDisabled, also on the way to D3Final at
+ * does: RTKit wakes the SMC and boots it; the buffers it asks for, while booting and after,
+ * are in its SRAM ("smc-region"), and are taken as named, with no answer. Then endpoint 0x20
+ * is started and INITIALIZE sent; the answer is the address of the shared area, which must
+ * lie in "smc-region". Stop (EvtDeviceD0ExitPreInterruptsDisabled, also on the way to D3Final at
  * removal and shutdown): RTKit quiesces the SMC, as m1n1's smc_shutdown() does.
  *
  * Writing a key: the value goes into the shared area, then WRITE_KEY; the SMC has 500 ms to
@@ -38,6 +43,7 @@ DRIVER_INITIALIZE DriverEntry;
 static EVT_WDF_DRIVER_DEVICE_ADD smc_device_add;
 static EVT_WDF_DEVICE_PREPARE_HARDWARE smc_prepare_hardware;
 static EVT_WDF_DEVICE_RELEASE_HARDWARE smc_release_hardware;
+static EVT_WDF_DEVICE_D0_ENTRY smc_d0_empty_mailbox;
 static EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED smc_d0_entry;
 static EVT_WDF_DEVICE_D0_EXIT_PRE_INTERRUPTS_DISABLED smc_d0_exit;
 static EVT_WDF_INTERRUPT_ISR smc_isr;
@@ -47,11 +53,16 @@ static EVT_WDF_IO_QUEUE_IO_INTERNAL_DEVICE_CONTROL smc_internal_ioctl;
 /* --------------------------------------------------------------------------------- */
 /* The coprocessor layer's callbacks; under the lock                                  */
 
-/* The SMC names its buffers in its SRAM: taken as they are, never answered. */
+/*
+ * The SMC names its buffers in its SRAM: taken as they are, never answered. Allocates
+ * nothing, so it runs at any IRQL, in the DPC too.
+ */
 static enum coproc_rtkit_given smc_buffer(void *ctx, struct coproc_rtkit_buffer *buf)
 {
     PSMC_DEVICE d = ctx;
 
+    smc_log("buffer of 0x%llx bytes at %016llx", (unsigned long long)buf->size,
+            (unsigned long long)buf->iova);
     if (!smc_region_holds(d->sram_pa, d->sram_size, buf->iova, buf->size)) {
         smc_log("buffer of 0x%llx bytes at %016llx is not in smc-region",
                 (unsigned long long)buf->size, (unsigned long long)buf->iova);
@@ -110,7 +121,7 @@ static bool smc_wait(PSMC_DEVICE d, bool (*done)(PSMC_DEVICE d))
     uint32_t left = SMC_TIMEOUT_US;
 
     for (;;) {
-        coproc_rtkit_service(&d->rtk, false);
+        coproc_rtkit_service(&d->rtk, true);
         if (done(d))
             return true;
         if (d->rtk.phase != RTKIT_RUNNING || left == 0)
@@ -132,6 +143,14 @@ static bool answered(PSMC_DEVICE d)
 
 /* --------------------------------------------------------------------------------- */
 /* Start and stop                                                                      */
+
+/* The interrupt is not connected yet: no lock, and nothing else reads the mailbox. */
+static NTSTATUS smc_d0_empty_mailbox(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
+{
+    UNREFERENCED_PARAMETER(previous);
+    coproc_asc_discard(&smc_get(device)->rtk.asc);
+    return STATUS_SUCCESS;
+}
 
 static NTSTATUS smc_d0_entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
 {
@@ -205,7 +224,7 @@ static void smc_dpc(WDFINTERRUPT irq, WDFOBJECT device)
     UNREFERENCED_PARAMETER(irq);
     smc_lock(d);
     if (d->state == SMC_INITIALIZING || d->state == SMC_READY)
-        coproc_rtkit_service(&d->rtk, false);
+        coproc_rtkit_service(&d->rtk, true);
     smc_unlock(d);
     KeSetEvent(&d->env.wake, IO_NO_INCREMENT, FALSE);
 }
@@ -408,6 +427,7 @@ static NTSTATUS smc_device_add(WDFDRIVER driver, PWDFDEVICE_INIT init)
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
     pnp.EvtDevicePrepareHardware = smc_prepare_hardware;
     pnp.EvtDeviceReleaseHardware = smc_release_hardware;
+    pnp.EvtDeviceD0Entry = smc_d0_empty_mailbox;
     pnp.EvtDeviceD0EntryPostInterruptsEnabled = smc_d0_entry;
     pnp.EvtDeviceD0ExitPreInterruptsDisabled = smc_d0_exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(init, &pnp);

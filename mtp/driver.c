@@ -4,6 +4,12 @@
  * coprocessor of the keyboard and the trackpad, and gives Windows one HID device
  * (docs/design/keyboard-trackpad.md).
  *
+ * Before the interrupts are connected (EvtDeviceD0Entry), what waits in the mailbox goes
+ * into the receive ring: a message waiting when the line is connected keeps the line high
+ * from the moment it is connected (findings/0186). The ring is handled once RTKit talks to
+ * the MTP: a takeover answers it, oslog's type 2 among it (findings/0189); a cold start
+ * empties it, as m1n1's rtkit_boot() does.
+ *
  * Start (EvtDeviceD0EntryPostInterruptsEnabled), by the ASC's RUN bit:
  *   - Clear: the cold start. DAPF, the page tables in "mtp-buffers", RTKit boots the MTP
  *     and gets its buffers out of "mtp-buffers"; the interfaces' initialization messages
@@ -33,6 +39,7 @@ static EVT_WDF_DRIVER_UNLOAD mtp_unload;
 static EVT_WDF_DRIVER_DEVICE_ADD mtp_device_add;
 static EVT_WDF_DEVICE_PREPARE_HARDWARE mtp_prepare_hardware;
 static EVT_WDF_DEVICE_RELEASE_HARDWARE mtp_release_hardware;
+static EVT_WDF_DEVICE_D0_ENTRY mtp_d0_take_mailbox;
 static EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED mtp_d0_entry;
 static EVT_WDF_DEVICE_D0_EXIT_PRE_INTERRUPTS_DISABLED mtp_d0_exit;
 static EVT_WDF_INTERRUPT_ISR mtp_mbox_isr;
@@ -161,13 +168,17 @@ static BOOLEAN mtp_mbox_isr(WDFINTERRUPT irq, ULONG message)
     return TRUE;
 }
 
-/* Answers the MTP's messages at any time: the buffers it asks for come out of mtp-buffers. */
+/*
+ * Answers the MTP's messages once RTKit talks to it: the buffers it asks for come out of
+ * mtp-buffers. Before, the ring waits for the start (mtp_d0_take_mailbox()).
+ */
 static void mtp_mbox_dpc(WDFINTERRUPT irq, WDFOBJECT device)
 {
     PMTP_DEVICE d = mtp_get(device);
 
     WdfInterruptAcquireLock(irq);
-    coproc_rtkit_service(&d->rtk, true);
+    if (d->rtk.phase != RTKIT_OFF)
+        coproc_rtkit_service(&d->rtk, true);
     mtp_log_set(MTP_LC_RTKIT_IGNORED, (long)d->rtk.ignored);
     mtp_log_set(MTP_LC_RTKIT_REFUSED, (long)d->rtk.refused);
     mtp_log_set(MTP_LC_MBOX_LOST, (long)d->rtk.asc.lost_all);
@@ -395,8 +406,8 @@ static bool mtp_adopt(PMTP_DEVICE d)
     if (!d->kbd)
         return false;
     mtp_rx(d, true);
+    /* answers what mtp_d0_take_mailbox() and the interrupt handler put into the ring */
     WdfInterruptAcquireLock(d->env.irq);
-    coproc_rtkit_init(&d->rtk);
     r = coproc_rtkit_adopt(&d->rtk);
     WdfInterruptReleaseLock(d->env.irq);
     if (r != COPROC_OK) {
@@ -425,6 +436,17 @@ static void mtp_set_state(PMTP_DEVICE d, enum mtp_state s)
     d->state = s;
     WdfSpinLockRelease(d->lock);
     mtp_log_set(MTP_LC_STATE, s);
+}
+
+/* The interrupts are not connected yet: no lock, and nothing else reads the mailbox. */
+static NTSTATUS mtp_d0_take_mailbox(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
+{
+    PMTP_DEVICE d = mtp_get(device);
+
+    UNREFERENCED_PARAMETER(previous);
+    coproc_rtkit_init(&d->rtk);
+    mtp_log("start: %u messages waited in the mailbox", coproc_rtkit_drain(&d->rtk));
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS mtp_d0_entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
@@ -631,6 +653,7 @@ static NTSTATUS mtp_device_add(WDFDRIVER driver, PWDFDEVICE_INIT init)
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
     pnp.EvtDevicePrepareHardware = mtp_prepare_hardware;
     pnp.EvtDeviceReleaseHardware = mtp_release_hardware;
+    pnp.EvtDeviceD0Entry = mtp_d0_take_mailbox;
     pnp.EvtDeviceD0EntryPostInterruptsEnabled = mtp_d0_entry;
     pnp.EvtDeviceD0ExitPreInterruptsDisabled = mtp_d0_exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(init, &pnp);

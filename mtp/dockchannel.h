@@ -20,8 +20,11 @@ struct mtp_dc {
 };
 
 /*
- * Interrupt when a byte has come: clears the flag, then unmasks; or masks. Other bits of
- * the mask are left as they are; the caller holds the interrupt's lock.
+ * Interrupt when a byte has come: clears the flag, then unmasks; or masks, then clears the
+ * flag, as Linux does for each interrupt of the block (handle_level_irq() masks and acks,
+ * kernel/irq/chip.c lines 420-430, 689-692; the ack clears the flag, dockchannel.c lines
+ * 285-291). Other bits of the mask are left as they are; the caller holds the interrupt's
+ * lock.
  */
 void mtp_dc_rx_irq(struct mtp_dc *dc, bool on);
 

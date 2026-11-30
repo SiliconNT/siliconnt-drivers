@@ -25,6 +25,7 @@ void mtp_dc_rx_irq(struct mtp_dc *dc, bool on)
         coproc_env_write32(dc->irq, IRQ_MASK, mask | IRQ_RX);
     } else {
         coproc_env_write32(dc->irq, IRQ_MASK, mask & ~IRQ_RX);
+        coproc_env_write32(dc->irq, IRQ_FLAG, IRQ_RX);
     }
 }
 

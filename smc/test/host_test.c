@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Host test of the SMC driver's pure parts: the _DSD lookup (dsd.c) and the messages
- * (proto.c). Built and run by ../../test.ps1. The node's names are the M4's (lab R93), the
- * messages and addresses what lab R46 saw.
+ * Host test of the SMC driver's pure parts: looking its names up in _DSD
+ * (../../coproc/acpi_dsd.c) and the messages (proto.c). Built and run by ../../test.ps1. The
+ * node's names are the M4's (lab R93), the messages and addresses what lab R46 saw.
  */
 
-#include "../dsd.h"
+#include "../../coproc/acpi_dsd.h"
 #include "../proto.h"
 
 #include <stdio.h>
@@ -21,7 +21,7 @@ static int g_failures;
         }                                                              \
     } while (0)
 
-/* An ACPI output buffer, built argument by argument (layout in dsd.h). */
+/* An ACPI output buffer, built argument by argument (layout in ../../coproc/acpi_dsd.h). */
 static uint8_t g_buf[1024];
 static uint32_t g_len;
 
@@ -98,14 +98,16 @@ static void build_dsd(void)
 
 static void test_dsd(void)
 {
+    struct coproc_dsd_value mem, irq;
     uint32_t at = 99;
 
     build_dsd();
-    CHECK(smc_dsd_find(g_buf, g_len, "memory-names", "smc-0", &at) == SMC_DSD_OK && at == 0);
-    CHECK(smc_dsd_find(g_buf, g_len, "memory-names", "smc-region", &at) == SMC_DSD_OK &&
-          at == 3);
-    CHECK(smc_dsd_find(g_buf, g_len, "interrupt-names", "smc-2", &at) == SMC_DSD_OK && at == 2);
-    CHECK(smc_dsd_find(g_buf, g_len, "memory-names", "smc-sram", &at) == SMC_DSD_MISSING);
+    CHECK(coproc_dsd_get(g_buf, g_len, "memory-names", &mem) == COPROC_DSD_OK);
+    CHECK(coproc_dsd_get(g_buf, g_len, "interrupt-names", &irq) == COPROC_DSD_OK);
+    CHECK(coproc_dsd_find_name(&mem, "smc-0", &at) == COPROC_DSD_OK && at == 0);
+    CHECK(coproc_dsd_find_name(&mem, "smc-region", &at) == COPROC_DSD_OK && at == 3);
+    CHECK(coproc_dsd_find_name(&irq, "smc-2", &at) == COPROC_DSD_OK && at == 2);
+    CHECK(coproc_dsd_find_name(&mem, "smc-sram", &at) == COPROC_DSD_MISSING);
 }
 
 static void test_proto(void)

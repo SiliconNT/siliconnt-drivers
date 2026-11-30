@@ -150,19 +150,16 @@ const uint8_t mtp_hid_cert_blob[256] = {
     0xcf, 0x17, 0xb7, 0xb8, 0xf4, 0xe1, 0x33, 0x08, 0x24, 0x8b, 0xc4, 0x43, 0xa5, 0xe5, 0x24, 0xc2,
 };
 
-/* Appends to the descriptor while there is room. */
+/* Appends to the descriptor. */
 struct out {
     uint8_t *p;
-    size_t n, room;
+    size_t n;
 };
 
 static void put(struct out *o, const uint8_t *b, size_t n)
 {
-    for (size_t i = 0; i < n; i++) {
-        if (o->n < o->room)
-            o->p[o->n] = b[i];
-        o->n++;
-    }
+    for (size_t i = 0; i < n; i++)
+        o->p[o->n++] = b[i];
 }
 
 static void put4(struct out *o, uint8_t prefix, uint32_t v)
@@ -182,9 +179,9 @@ static void axis(struct out *o, uint32_t span, uint32_t size, uint8_t usage)
     put(o, b, sizeof(b));
 }
 
-size_t mtp_hid_descriptor(uint8_t *out, size_t room, const struct mtp_tp_dims *dims)
+size_t mtp_hid_descriptor(uint8_t out[MTP_HID_DESCRIPTOR_MAX], const struct mtp_tp_dims *dims)
 {
-    struct out o = {out, 0, room};
+    struct out o = {out, 0};
 
     put(&o, keyboard, sizeof(keyboard));
     put(&o, consumer, sizeof(consumer));
@@ -200,5 +197,5 @@ size_t mtp_hid_descriptor(uint8_t *out, size_t room, const struct mtp_tp_dims *d
         put(&o, configuration, sizeof(configuration));
         put(&o, mouse, sizeof(mouse));
     }
-    return o.n <= room ? o.n : 0;
+    return o.n;
 }

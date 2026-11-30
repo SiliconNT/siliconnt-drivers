@@ -91,7 +91,7 @@ uint32_t mtp_pt_ttbr(uint64_t pa)
 
 bool mtp_pt_layout(uint64_t region_size, struct mtp_pt_layout *l)
 {
-    if (region_size == 0 || region_size % MTP_PAGE)
+    if (region_size % MTP_PAGE)
         return false;
     /* level-2 tables for every 32 MiB the region could reach; one more page at most */
     l->l2_tables = mtp_pt_l1_index(MTP_IOVA_BASE + region_size - 1) -

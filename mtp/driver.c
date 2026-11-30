@@ -24,7 +24,6 @@
 /* "_DSD", as ACPI wants a method name in a ULONG. */
 #define ACPI_METHOD_DSD ((ULONG)('_' | ('D' << 8) | ('S' << 16) | ('D' << 24)))
 
-#define MTP_ANSWER_MS 1000 /* as Linux's COMMAND_TIMEOUT_MS */
 #define MTP_START_MS  2000 /* for the initialization messages and STM to be ready */
 /* At most this much is read away at a takeover: the MTP's ring is 16 KiB (findings/0189) */
 #define MTP_DRAIN_MAX (64u * 1024u)
@@ -41,151 +40,6 @@ static EVT_WDF_INTERRUPT_DPC mtp_mbox_dpc;
 static EVT_WDF_INTERRUPT_ISR mtp_dc_isr;
 static EVT_WDF_INTERRUPT_DPC mtp_dc_dpc;
 static EVT_WDF_INTERRUPT_ISR mtp_dart_isr;
-
-/* --------------------------------------------------------------------------------- */
-/* The buffers RTKit asks for; under the mailbox's lock                                */
-
-bool mtp_take(PMTP_DEVICE d, uint64_t size, uint64_t *offset)
-{
-    uint64_t need = (size + MTP_PAGE - 1) & ~(uint64_t)(MTP_PAGE - 1);
-
-    if (need > d->layout.buf_size - d->used) {
-        mtp_log("mtp-buffers: no room for 0x%llx bytes; 0x%llx of 0x%llx given out",
-                (unsigned long long)need, (unsigned long long)d->used,
-                (unsigned long long)d->layout.buf_size);
-        return false;
-    }
-    *offset = d->used;
-    d->used += need;
-    return true;
-}
-
-static enum coproc_rtkit_given mtp_buffer(void *ctx, struct coproc_rtkit_buffer *buf)
-{
-    PMTP_DEVICE d = ctx;
-    uint64_t off;
-
-    if (buf->iova) {
-        mtp_log("buffer at the MTP's own address %016llx: not in mtp-buffers",
-                (unsigned long long)buf->iova);
-        return COPROC_RTKIT_REFUSED;
-    }
-    if (!mtp_take(d, buf->size, &off))
-        return COPROC_RTKIT_REFUSED;
-    buf->iova = MTP_IOVA_BASE + off;
-    buf->dma.va = (char *)d->region.va + d->layout.buf_offset + off;
-    buf->dma.dva = d->region.dva + d->layout.buf_offset + off;
-    buf->dma.size = buf->size;
-    return COPROC_RTKIT_TELL;
-}
-
-/* The buffers stay with the MTP while it runs: nothing to undo. */
-static bool mtp_unbuffer(void *ctx, struct coproc_rtkit_buffer *buf)
-{
-    UNREFERENCED_PARAMETER(ctx);
-    UNREFERENCED_PARAMETER(buf);
-    return true;
-}
-
-static const struct coproc_rtkit_ops mtp_rtkit_ops = {mtp_buffer, mtp_unbuffer, NULL};
-
-/* --------------------------------------------------------------------------------- */
-/* Commands; PASSIVE_LEVEL                                                             */
-
-/* Writes a packet into the DockChannel, waiting for room up to MTP_ANSWER_MS. */
-static bool mtp_send_bytes(PMTP_DEVICE d, const uint8_t *p, size_t len)
-{
-    LARGE_INTEGER ms;
-
-    ms.QuadPart = -10000;
-    for (uint32_t t = 0;; t++) {
-        size_t n = mtp_dc_write(&d->dc, p, len);
-
-        p += n;
-        len -= n;
-        if (len == 0)
-            return true;
-        if (t == MTP_ANSWER_MS)
-            return false;
-        KeDelayExecutionThread(KernelMode, FALSE, &ms);
-    }
-}
-
-NTSTATUS mtp_command(PMTP_DEVICE d, uint8_t iface, uint8_t flags, const uint8_t *payload,
-                     uint16_t len, struct mtp_answer *a)
-{
-    uint8_t pkt[64];
-    LARGE_INTEGER timeout;
-    NTSTATUS status = STATUS_SUCCESS;
-    size_t n;
-
-    RtlZeroMemory(a, sizeof(*a));
-    WdfWaitLockAcquire(d->cmd_lock, NULL);
-    WdfSpinLockAcquire(d->lock);
-    if (d->state != MTP_STARTING && d->state != MTP_RUNNING) {
-        WdfSpinLockRelease(d->lock);
-        WdfWaitLockRelease(d->cmd_lock);
-        return STATUS_DEVICE_NOT_READY;
-    }
-    d->cmd.due = true;
-    d->cmd.iface = iface;
-    d->cmd.seq = d->iface[iface].seq;
-    d->cmd.flags = flags;
-    d->cmd.id = payload[0];
-    KeClearEvent(&d->answered);
-    n = mtp_build(pkt, sizeof(pkt), iface, d->cmd.seq, flags, payload, len);
-    WdfSpinLockRelease(d->lock);
-
-    timeout.QuadPart = -10000LL * MTP_ANSWER_MS;
-    if (!n || !mtp_send_bytes(d, pkt, n))
-        status = STATUS_IO_DEVICE_ERROR;
-    else if (KeWaitForSingleObject(&d->answered, Executive, KernelMode, FALSE, &timeout) ==
-             STATUS_TIMEOUT)
-        status = STATUS_IO_TIMEOUT;
-
-    WdfSpinLockAcquire(d->lock);
-    if (status == STATUS_SUCCESS)
-        *a = d->cmd.answer;
-    d->cmd.due = false;
-    d->iface[iface].seq++;
-    WdfSpinLockRelease(d->lock);
-    WdfWaitLockRelease(d->cmd_lock);
-    if (status != STATUS_SUCCESS)
-        mtp_log("command %02x to interface %u: no answer (0x%08x)", payload[0], iface, status);
-    return status;
-}
-
-bool mtp_enable(PMTP_DEVICE d, uint8_t iface)
-{
-    uint8_t p[2];
-    struct mtp_answer a;
-    NTSTATUS status;
-
-    status = mtp_command(d, MTP_IFACE_COMM, MTP_FLAGS_SET_FEATURE, p,
-                         (uint16_t)mtp_cmd_enable(p, iface), &a);
-    if (NT_SUCCESS(status) && a.retcode == 0)
-        return true;
-    mtp_log("enable interface %u: return code %08x", iface, a.retcode);
-    return false;
-}
-
-bool mtp_wait_for(PMTP_DEVICE d, mtp_cond cond, uint32_t ms)
-{
-    ULONGLONG end = KeQueryInterruptTime() + 10000ull * ms, now;
-    LARGE_INTEGER timeout;
-    bool done;
-
-    for (;;) {
-        WdfSpinLockAcquire(d->lock);
-        done = cond(d);
-        WdfSpinLockRelease(d->lock);
-        now = KeQueryInterruptTime();
-        if (done || now >= end)
-            return done;
-        timeout.QuadPart = -(LONGLONG)(end - now);
-        KeWaitForSingleObject(&d->event, Executive, KernelMode, FALSE, &timeout);
-    }
-}
 
 /* --------------------------------------------------------------------------------- */
 /* Receiving; the DockChannel's DPC                                                    */
@@ -244,7 +98,7 @@ static void mtp_handle_event(PMTP_DEVICE d, const uint8_t *data, size_t len)
         mtp_log("notification %02x of %u bytes", len ? data[0] : 0, (unsigned)len);
         return;
     }
-    KeSetEvent(&d->event, IO_NO_INCREMENT, FALSE);
+    KeSetEvent(&d->notified, IO_NO_INCREMENT, FALSE);
 }
 
 static void mtp_handle_packet(PMTP_DEVICE d, const struct mtp_packet *p)
@@ -462,14 +316,15 @@ static uint8_t iface_named(PMTP_DEVICE d, const char *name)
     return 0;
 }
 
-static bool inits_done(PMTP_DEVICE d)
+static bool inits_done(PMTP_DEVICE d, uint8_t iface)
 {
+    UNREFERENCED_PARAMETER(iface);
     return iface_named(d, "stm") && iface_named(d, "keyboard") && iface_named(d, "multi-touch");
 }
 
-static bool waited_iface_ready(PMTP_DEVICE d)
+static bool iface_ready(PMTP_DEVICE d, uint8_t iface)
 {
-    return d->iface[d->wait_iface].ready;
+    return d->iface[iface].ready;
 }
 
 /* The MTP's ASC is stopped: start it and its interfaces, Linux's order (STM first). */
@@ -494,7 +349,7 @@ static bool mtp_cold_start(PMTP_DEVICE d)
         return false;
     }
     mtp_rx(d, true);
-    if (!mtp_wait_for(d, inits_done, MTP_START_MS)) {
+    if (!mtp_wait_for(d, inits_done, 0, MTP_START_MS)) {
         mtp_log("start: no initialization of stm, keyboard and multi-touch");
         return false;
     }
@@ -502,12 +357,11 @@ static bool mtp_cold_start(PMTP_DEVICE d)
     stm = iface_named(d, "stm");
     d->kbd = iface_named(d, "keyboard");
     d->mt = iface_named(d, "multi-touch");
-    d->wait_iface = stm;
     WdfSpinLockRelease(d->lock);
     mtp_save_ifaces(d);
     if (!mtp_enable(d, stm))
         return false;
-    if (!mtp_wait_for(d, waited_iface_ready, MTP_START_MS)) {
+    if (!mtp_wait_for(d, iface_ready, stm, MTP_START_MS)) {
         mtp_log("start: stm not ready");
         return false;
     }
@@ -577,6 +431,7 @@ static NTSTATUS mtp_d0_entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
 {
     PMTP_DEVICE d = mtp_get(device);
     bool running, ok;
+    int r;
 
     UNREFERENCED_PARAMETER(previous);
     WdfSpinLockAcquire(d->lock);
@@ -593,18 +448,16 @@ static NTSTATUS mtp_d0_entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
     running = coproc_asc_cpu_running(&d->rtk.asc);
     mtp_log("start: the MTP is %s", running ? "running" : "stopped");
     ok = running ? mtp_adopt(d) : mtp_cold_start(d);
-    if (ok) {
-        d->desc_len = mtp_hid_descriptor(d->desc, sizeof(d->desc), d->has_tp ? &d->dims : NULL);
-        ok = d->desc_len != 0;
-    }
     if (!ok) {
         mtp_set_state(d, MTP_BROKEN);
         mtp_rx(d, false);
         /* a next start takes the MTP over; it must find AP power IDLE */
-        mtp_log("start failed; AP idle: %d", mtp_idle(d));
+        r = mtp_idle(d);
+        mtp_log("start failed; AP idle: %d", r);
         mtp_log_keep();
         return STATUS_DEVICE_NOT_READY;
     }
+    d->desc_len = mtp_hid_descriptor(d->desc, d->has_tp ? &d->dims : NULL);
     mtp_set_state(d, MTP_RUNNING);
     mtp_log("start: keyboard on interface %u; %s", d->kbd,
             d->has_tp ? "trackpad on" : "no trackpad");
@@ -637,7 +490,7 @@ static NTSTATUS mtp_read_dsd(PMTP_DEVICE d)
     ULONG_PTR returned = 0;
     PVOID buf;
     NTSTATUS status;
-    enum mtp_dsd_result r;
+    enum coproc_dsd_result r;
 
     buf = ExAllocatePool2(POOL_FLAG_PAGED, MTP_DSD_SIZE, MTP_POOL_TAG);
     if (!buf)
@@ -790,7 +643,7 @@ static NTSTATUS mtp_device_add(WDFDRIVER driver, PWDFDEVICE_INIT init)
     d->device = device;
     KeInitializeEvent(&d->env.wake, SynchronizationEvent, FALSE);
     KeInitializeEvent(&d->answered, NotificationEvent, FALSE);
-    KeInitializeEvent(&d->event, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&d->notified, SynchronizationEvent, FALSE);
     status = WdfSpinLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &d->lock);
     if (NT_SUCCESS(status))
         status = WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &d->cmd_lock);

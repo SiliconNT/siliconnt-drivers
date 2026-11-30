@@ -37,6 +37,7 @@ enum mtp_log_counter {
     MTP_LC_BYTES_SKIPPED,    /* bytes that did not start a packet */
     MTP_LC_ANSWERS_UNWANTED, /* answers to nothing the driver waits for */
     MTP_LC_FRAMES,           /* trackpad frames */
+    MTP_LC_FRAMES_BAD,       /* trackpad reports 0x75 that are not whole frames */
     MTP_LC_FRAMES_LOST,      /* times the frame counter skipped (lab R79) */
     MTP_LC_REPORTS,          /* reports given to Windows */
     MTP_LC_REPORTS_DROPPED,  /* reports with no read waiting and no room to keep them */

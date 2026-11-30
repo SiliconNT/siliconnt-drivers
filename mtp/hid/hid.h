@@ -42,6 +42,7 @@
 #define MTP_HID_MODE_MOUSE    0
 #define MTP_HID_MODE_TOUCHPAD 3
 
+/* Room for the report descriptor: it has 700 bytes with the touchpad, 89 without. */
 #define MTP_HID_DESCRIPTOR_MAX 1024
 
 /* The trackpad's feature report 0xD9 (findings/0185): its size and the range of its coordinates. */
@@ -56,8 +57,8 @@ struct mtp_tp_dims {
 /* d is the report, its number first. */
 bool mtp_tp_dims_parse(const uint8_t *d, size_t len, struct mtp_tp_dims *dims);
 
-/* The report descriptor; dims NULL: keyboard and consumer control only. 0 when no room. */
-size_t mtp_hid_descriptor(uint8_t *out, size_t room, const struct mtp_tp_dims *dims);
+/* The report descriptor and its length; dims NULL: keyboard and consumer control only. */
+size_t mtp_hid_descriptor(uint8_t out[MTP_HID_DESCRIPTOR_MAX], const struct mtp_tp_dims *dims);
 
 /* The default certification blob of Microsoft's "Windows Precision Touchpad collection". */
 extern const uint8_t mtp_hid_cert_blob[256];
@@ -87,6 +88,12 @@ bool mtp_hid_keyboard(const uint8_t *in, size_t len, struct mtp_hid_keys *out);
  */
 #define MTP_TP_FRAME_REPORT 0x75
 
+/*
+ * Whether the report is a whole frame, with as many fingers as its header says. The
+ * functions below take only frames it passed.
+ */
+bool mtp_tp_frame_ok(const uint8_t *frame, size_t len);
+
 /* What one frame leaves for the next. */
 struct mtp_tp_state {
     struct mtp_tp_contact {
@@ -102,13 +109,17 @@ struct mtp_tp_state {
 /*
  * Input mode 3: the precision touchpad report. A contact that leaves the surface is
  * reported once more with the tip switch clear, where it was last. surface and button are
- * the switches Windows set. Returns the report's length, 0 when there is none to send.
+ * the switches Windows set; with both off there is no report to send, and it returns false.
+ * The report is MTP_HID_TOUCHPAD_LEN bytes.
  */
-size_t mtp_hid_touchpad(const uint8_t *frame, size_t len, const struct mtp_tp_dims *dims,
-                        bool surface, bool button, struct mtp_tp_state *st, uint8_t *report);
+bool mtp_hid_touchpad(const uint8_t *frame, const struct mtp_tp_dims *dims, bool surface,
+                      bool button, struct mtp_tp_state *st, uint8_t *report);
 
-/* Input mode 0: the mouse report, from the first finger on the surface and the button. */
-size_t mtp_hid_mouse(const uint8_t *frame, size_t len, struct mtp_tp_state *st, uint8_t *report);
+/*
+ * Input mode 0: the mouse report, MTP_HID_MOUSE_LEN bytes, from the first finger on the
+ * surface and the button.
+ */
+void mtp_hid_mouse(const uint8_t *frame, struct mtp_tp_state *st, uint8_t *report);
 
 /*
  * Whether frames were lost before frame (lab R79): the counter skipped while fingers were
@@ -122,6 +133,6 @@ struct mtp_tp_seq {
     uint8_t fingers;
 };
 
-bool mtp_tp_frames_lost(struct mtp_tp_seq *seq, const uint8_t *frame, size_t len);
+bool mtp_tp_frames_lost(struct mtp_tp_seq *seq, const uint8_t *frame);
 
 #endif

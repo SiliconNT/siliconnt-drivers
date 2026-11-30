@@ -1,30 +1,22 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * What the MTP driver reads out of the MTP0 node's _DSD (ACPI\SLNT0002), out of what ACPI
- * returns for it (IOCTL_ACPI_EVAL_METHOD).
- *
- * The firmware lists the node's register ranges and interrupt lines in _CRS in the order of
- * the device tree and names them in _DSD, in the same order. Every other property of
- * /arm-io/mtp, /arm-io/dart-mtp, /arm-io/dockchannel-mtp and the nodes below them is
- * there too, keyed "node/property" (SiliconNT docs/design/firmware.md):
- *   _DSD = Package { ToUUID("daffd814-6eba-4d8c-8a91-bc9bbf4aa301"),
- *                    Package { Package (2) { "memory-names", Package () { "mtp-0", ... } },
- *                              Package (2) { "interrupt-names", Package () { "mtp-0", ... } },
- *                              Package (2) { "dart-mtp/dapf-instance-0", Package () { ... } },
- *                              ... } }
- * A value of more than 255 words is split into "key", "key+1", "key+2" ...
- *
- * The output buffer has the layout of ACPI_EVAL_OUTPUT_BUFFER_V1 in the WDK's acpiioct.h,
- * as ../smc/dsd.h describes it.
+ * returns for it (IOCTL_ACPI_EVAL_METHOD), with ../coproc/acpi_dsd.h. Besides the names,
+ * every property of /arm-io/mtp, /arm-io/dart-mtp, /arm-io/dockchannel-mtp and the nodes
+ * below them is there, keyed "node/property" (SiliconNT docs/design/firmware.md); a value of
+ * more than 255 words is split into "key", "key+1", "key+2" ...
  *
  * Pure C, no Windows: built into the driver and the host test (test/host_test.c).
  */
 #ifndef MTP_DSD_H
 #define MTP_DSD_H
 
-#include "../coproc/coproc_env.h"
+#include "../coproc/acpi_dsd.h"
 
-/* The buffer the driver evaluates _DSD into, as ../smc/dsd.h. */
+/*
+ * The buffer the driver evaluates _DSD into: a package of this format has at most 64 KiB
+ * (its DataLength is 16 bits), and the properties are one package.
+ */
 #define MTP_DSD_SIZE (128u * 1024u)
 
 /* The register ranges the driver uses, by their names in "memory-names". */
@@ -51,14 +43,6 @@ enum mtp_line {
 #define MTP_DAPF_WORDS       13
 #define MTP_DAPF_MAX_ENTRIES 32
 
-enum mtp_dsd_result {
-    MTP_DSD_OK = 0,
-    MTP_DSD_BAD_BUFFER,   /* not an ACPI output buffer, or an argument runs past its end */
-    MTP_DSD_NO_UUID,      /* no package for the Device Properties UUID */
-    MTP_DSD_BAD_PROPERTY, /* a property is not a (string, value) pair, or not of its shape */
-    MTP_DSD_MISSING       /* a property or a name the driver needs is not there */
-};
-
 struct mtp_dsd {
     uint32_t range[MTP_RGN_COUNT]; /* the place of each among the node's memory ranges */
     uint32_t line[MTP_LINE_COUNT]; /* the place of each among its interrupts */
@@ -77,6 +61,6 @@ struct mtp_dsd {
     uint32_t reset[4];
 };
 
-enum mtp_dsd_result mtp_dsd_parse(const void *buf, uint32_t len, struct mtp_dsd *dsd);
+enum coproc_dsd_result mtp_dsd_parse(const void *buf, uint32_t len, struct mtp_dsd *dsd);
 
 #endif

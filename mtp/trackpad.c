@@ -212,9 +212,9 @@ static bool power2(PMTP_DEVICE d, WDFIOTARGET smc, const struct mtp_power *pw)
     return on;
 }
 
-static bool ready_or_gpio(PMTP_DEVICE d)
+static bool ready_or_gpio(PMTP_DEVICE d, uint8_t iface)
 {
-    return d->iface[d->wait_iface].ready || d->gpio_due;
+    return d->iface[iface].ready || d->gpio_due;
 }
 
 /*
@@ -227,13 +227,14 @@ static bool wait_ready(PMTP_DEVICE d, WDFIOTARGET smc, const struct mtp_power *p
     struct mtp_gpio gpio;
     uint8_t req[16], p[5 + 16];
     uint8_t len;
+    uint32_t ret;
     bool ready, ok;
 
     while ((now = KeQueryInterruptTime()) < end) {
-        if (!mtp_wait_for(d, ready_or_gpio, (uint32_t)((end - now) / 10000) + 1))
+        if (!mtp_wait_for(d, ready_or_gpio, d->mt, (uint32_t)((end - now) / 10000) + 1))
             return false;
         WdfSpinLockAcquire(d->lock);
-        ready = d->iface[d->wait_iface].ready;
+        ready = d->iface[d->mt].ready;
         len = d->gpio_len;
         RtlCopyMemory(req, d->gpio, len);
         d->gpio_due = false;
@@ -242,8 +243,8 @@ static bool wait_ready(PMTP_DEVICE d, WDFIOTARGET smc, const struct mtp_power *p
             return true;
         ok = mtp_parse_gpio(req, len, &gpio) && gpio.iface == d->mt && gpio.cmd == 3 &&
              reset_pin(d, smc, pw, false) && reset_pin(d, smc, pw, true);
-        mtp_log("trackpad: GPIO request answered: %08x",
-                comm(d, p, mtp_cmd_gpio_ack(p, ok ? 0 : MTP_HOST_STEP_FAILED, req, len)));
+        ret = comm(d, p, mtp_cmd_gpio_ack(p, ok ? 0 : MTP_HOST_STEP_FAILED, req, len));
+        mtp_log("trackpad: GPIO request answered: %08x", ret);
     }
     return false;
 }
@@ -267,7 +268,6 @@ bool mtp_trackpad_dims(PMTP_DEVICE d)
 static void expect_ready(PMTP_DEVICE d)
 {
     WdfSpinLockAcquire(d->lock);
-    d->wait_iface = d->mt;
     d->iface[d->mt].ready = false;
     d->gpio_due = false;
     WdfSpinLockRelease(d->lock);
@@ -281,6 +281,7 @@ bool mtp_trackpad_start(PMTP_DEVICE d)
     struct mtp_power pw;
     WDFIOTARGET smc = NULL;
     uint8_t p[4];
+    uint32_t off, on;
     NTSTATUS status;
     bool up = false;
 
@@ -307,8 +308,9 @@ bool mtp_trackpad_start(PMTP_DEVICE d)
     up = power2(d, smc, &pw) && wait_ready(d, smc, &pw);
     if (!up) {
         expect_ready(d);
-        mtp_log("trackpad: power method 1: %08x %08x", comm(d, p, mtp_cmd_power1(p, d->mt, 0)),
-                comm(d, p, mtp_cmd_power1(p, d->mt, 2)));
+        off = comm(d, p, mtp_cmd_power1(p, d->mt, 0));
+        on = comm(d, p, mtp_cmd_power1(p, d->mt, 2));
+        mtp_log("trackpad: power method 1: %08x %08x", off, on);
         up = wait_ready(d, smc, &pw);
     }
     if (!up)

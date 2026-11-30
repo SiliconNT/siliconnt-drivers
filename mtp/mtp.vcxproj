@@ -43,6 +43,8 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="driver.c" />
+    <ClCompile Include="command.c" />
+    <ClCompile Include="buffers.c" />
     <ClCompile Include="env_kmdf.c" />
     <ClCompile Include="hidio.c" />
     <ClCompile Include="trackpad.c" />
@@ -57,6 +59,7 @@
     <ClCompile Include="hid\touchpad.c" />
     <ClCompile Include="..\coproc\asc.c" />
     <ClCompile Include="..\coproc\rtkit.c" />
+    <ClCompile Include="..\coproc\acpi_dsd.c" />
     <Inf Include="mtp.inf" />
     <FilesToPackage Include="$(TargetPath)" />
   </ItemGroup>

@@ -19,11 +19,17 @@
 #include <acpiioct.h>
 #include <initguid.h> /* defines the GUID in smc_ioctl.h */
 
-#include "dsd.h"
+#include "../coproc/acpi_dsd.h"
 #include "proto.h"
 #include "smc_ioctl.h"
 
 #define SMC_POOL_TAG ((ULONG)('S' | ('m' << 8) | ('c' << 16) | ('d' << 24)))
+
+/*
+ * The buffer _DSD is evaluated into: a package of this format has at most 64 KiB (its
+ * DataLength is 16 bits), and the properties are one package.
+ */
+#define SMC_DSD_SIZE (128u * 1024u)
 
 /* "_DSD", as ACPI wants a method name in a ULONG. */
 #define ACPI_METHOD_DSD ((ULONG)('_' | ('D' << 8) | ('S' << 16) | ('D' << 24)))
@@ -292,20 +298,25 @@ struct smc_places {
 
 static NTSTATUS read_places(WDFDEVICE device, struct smc_places *p)
 {
+    struct coproc_dsd_value names;
     PVOID buf;
     ULONG got;
     NTSTATUS status = eval_dsd(device, &buf, &got);
-    enum smc_dsd_result r;
+    enum coproc_dsd_result r;
 
     if (!NT_SUCCESS(status)) {
         smc_log("resources: _DSD could not be evaluated (0x%08x)", status);
         return status;
     }
-    r = smc_dsd_find(buf, got, "memory-names", "smc-0", &p->asc);
+    r = coproc_dsd_get(buf, got, "memory-names", &names);
     if (!r)
-        r = smc_dsd_find(buf, got, "memory-names", "smc-region", &p->sram);
+        r = coproc_dsd_find_name(&names, "smc-0", &p->asc);
     if (!r)
-        r = smc_dsd_find(buf, got, "interrupt-names", "smc-2", &p->mbox);
+        r = coproc_dsd_find_name(&names, "smc-region", &p->sram);
+    if (!r)
+        r = coproc_dsd_get(buf, got, "interrupt-names", &names);
+    if (!r)
+        r = coproc_dsd_find_name(&names, "smc-2", &p->mbox);
     ExFreePoolWithTag(buf, SMC_POOL_TAG);
     if (r) {
         smc_log("resources: _DSD (%u bytes) not understood (%d)", got, r);

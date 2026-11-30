@@ -44,10 +44,10 @@
   <ItemGroup>
     <ClCompile Include="driver.c" />
     <ClCompile Include="env_kmdf.c" />
-    <ClCompile Include="dsd.c" />
     <ClCompile Include="proto.c" />
     <ClCompile Include="..\coproc\asc.c" />
     <ClCompile Include="..\coproc\rtkit.c" />
+    <ClCompile Include="..\coproc\acpi_dsd.c" />
     <Inf Include="smc.inf" />
     <FilesToPackage Include="$(TargetPath)" />
   </ItemGroup>

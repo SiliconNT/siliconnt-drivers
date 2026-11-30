@@ -11,7 +11,7 @@ the SiliconNT repository (`docs/design/`).
 | `smc/` | System Management Controller (SMC), `ACPI\SLNT0003` | KMDF function driver. It starts the SMC's coprocessor and quiesces it when the device stops, including at shutdown. Other kernel-mode drivers write SMC keys through its device interface (`smc_ioctl.h`). |
 | `mtp/` | Internal keyboard and trackpad, behind the MTP coprocessor, `ACPI\SLNT0002` | KMDF lower filter under Windows's `mshidkmdf`. It starts the MTP, or takes over an MTP that an earlier copy of the driver left running, and gives Windows one HID device: keyboard, consumer control, precision touchpad, its configuration, and a mouse. When the device stops, the MTP keeps running with its buffers. The trackpad needs two files from the boot disk and the SMC driver; without them only the keyboard works. |
 
-`coproc/` is not a driver. It holds the code that the drivers share for Apple's coprocessors: the control register and mailbox (`asc.c`) and the RTKit protocol (`rtkit.c`), rewritten from m1n1 v1.9.9's MIT files (`LICENSE.m1n1`). It is plain C with no operating system in it. Each driver, and the firmware, implements `coproc_env.h` for it. The caller makes the buffers the coprocessor asks for and talks to the coprocessor's application endpoints (`rtkit.h`).
+`coproc/` is not a driver. It holds the code that the drivers share for Apple's coprocessors: the control register and mailbox (`asc.c`) and the RTKit protocol (`rtkit.c`), rewritten from m1n1 v1.9.9's MIT files (`LICENSE.m1n1`). It is plain C with no operating system in it. Each driver, and the firmware, implements `coproc_env.h` for it. The caller makes the buffers the coprocessor asks for and talks to the coprocessor's application endpoints (`rtkit.h`). `acpi_dsd.c` reads a node's `_DSD`, where the firmware names each register range and interrupt line; all three drivers use it.
 
 `ans/` in more detail:
 
@@ -32,6 +32,7 @@ the SiliconNT repository (`docs/design/`).
 | Path | What |
 |---|---|
 | `mtp/driver.c` | KMDF entry points: resources, interrupts, receiving packets, the start (cold or takeover) and the stop. A cold start writes each interface's number into the volatile registry key `Interfaces` under the device's hardware key; a takeover reads them back. |
+| `mtp/command.c`, `buffers.c` | Commands to the MTP and their answers; the memory every buffer of the MTP comes out of. |
 | `mtp/trackpad.c` | Brings the trackpad up at a cold start: `siliconnt-mtfw.bin` and `siliconnt-mtpower.bin` from `\SystemRoot\System32\drivers\`, the reset pin through the SMC driver, power method 2, then method 1, and the trackpad's size. |
 | `mtp/hidio.c` | The HID requests `mshidkmdf` passes down: descriptors, reads, feature reports, the keyboard's LEDs. |
 | `mtp/dart.c`, `dockchannel.c` | The MTP's DART and DAPF, rewritten from m1n1 v1.9.9's MIT files (`coproc/LICENSE.m1n1`), and its DockChannel. The page tables and every buffer the MTP gets are in `mtp-buffers`, memory the firmware keeps for the MTP. |

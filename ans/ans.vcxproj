@@ -62,6 +62,7 @@
     <ClCompile Include="core\sart.c" />
     <ClCompile Include="..\coproc\asc.c" />
     <ClCompile Include="..\coproc\rtkit.c" />
+    <ClCompile Include="..\coproc\acpi_dsd.c" />
     <Inf Include="ans.inf" />
     <FilesToPackage Include="$(TargetPath)" />
   </ItemGroup>

@@ -98,9 +98,8 @@ typedef struct _MTP_DEVICE {
     struct mtp_iface iface[MTP_IFACES];
     uint8_t kbd, mt; /* the keyboard's and the trackpad's interface; 0: not known */
     struct mtp_cmd cmd;
-    KEVENT answered;    /* set when cmd.due goes false */
-    KEVENT event;       /* set on every notification */
-    uint8_t wait_iface; /* the interface the start waits to be ready */
+    KEVENT answered; /* set when cmd.due goes false */
+    KEVENT notified; /* set on every notification */
     bool gpio_due;   /* a GPIO request waits for the trackpad's start */
     uint8_t gpio[16];
     uint8_t gpio_len;
@@ -129,16 +128,19 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(MTP_DEVICE, mtp_get)
 #define MTP_POOL_TAG ((ULONG)('M' | ('t' << 8) | ('p' << 16) | ('d' << 24)))
 
 /*
- * driver.c. mtp_command() sends a command and waits for its answer, PASSIVE_LEVEL, while
- * the device is starting or running. mtp_wait_for() waits until cond(d), checked under
- * lock, is true. mtp_take() gives out buffer memory, under the mailbox's lock.
+ * command.c, PASSIVE_LEVEL. mtp_command() sends a command and waits for its answer while
+ * the device is starting or running. mtp_wait_for() waits until cond(d, iface), checked
+ * under lock, is true.
  */
 NTSTATUS mtp_command(PMTP_DEVICE d, uint8_t iface, uint8_t flags, const uint8_t *payload,
                      uint16_t len, struct mtp_answer *a);
 bool mtp_enable(PMTP_DEVICE d, uint8_t iface);
-typedef bool (*mtp_cond)(PMTP_DEVICE d);
-bool mtp_wait_for(PMTP_DEVICE d, mtp_cond cond, uint32_t ms);
+typedef bool (*mtp_cond)(PMTP_DEVICE d, uint8_t iface);
+bool mtp_wait_for(PMTP_DEVICE d, mtp_cond cond, uint8_t iface, uint32_t ms);
+
+/* buffers.c, under the mailbox's lock: memory out of mtp-buffers, and RTKit's callbacks. */
 bool mtp_take(PMTP_DEVICE d, uint64_t size, uint64_t *offset);
+extern const struct coproc_rtkit_ops mtp_rtkit_ops;
 
 /* trackpad.c: brings the trackpad up and reads its size into d->dims. */
 bool mtp_trackpad_start(PMTP_DEVICE d);

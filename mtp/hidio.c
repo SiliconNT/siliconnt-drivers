@@ -101,31 +101,33 @@ void mtp_hid_input(PMTP_DEVICE d, uint8_t iface, const uint8_t *data, size_t len
     }
     if (iface != d->mt || !len || data[0] != MTP_TP_FRAME_REPORT)
         return;
+    if (!mtp_tp_frame_ok(data, len)) {
+        mtp_log_add(MTP_LC_FRAMES_BAD, 1);
+        mtp_log("trackpad: frame of %u bytes not understood", (unsigned)len);
+        return;
+    }
     mtp_log_add(MTP_LC_FRAMES, 1);
-    if (mtp_tp_frames_lost(&d->tp_seq, data, len)) {
+    if (mtp_tp_frames_lost(&d->tp_seq, data)) {
         mtp_log_add(MTP_LC_FRAMES_LOST, 1);
         mtp_log("trackpad: frames lost before frame %u", data[1]);
     }
     WdfSpinLockAcquire(d->lock);
-    if (d->state == MTP_RUNNING && d->has_tp)
-        n = d->mode == MTP_HID_MODE_TOUCHPAD
-                ? mtp_hid_touchpad(data, len, &d->dims, d->surface, d->button, &d->tp, report)
-                : mtp_hid_mouse(data, len, &d->tp, report);
+    if (d->state != MTP_RUNNING || !d->has_tp) {
+        /* the start is not through: no report yet */
+    } else if (d->mode != MTP_HID_MODE_TOUCHPAD) {
+        mtp_hid_mouse(data, &d->tp, report);
+        n = MTP_HID_MOUSE_LEN;
+    } else if (mtp_hid_touchpad(data, &d->dims, d->surface, d->button, &d->tp, report)) {
+        n = MTP_HID_TOUCHPAD_LEN;
+    }
     WdfSpinLockRelease(d->lock);
     if (n)
         mtp_report(d, report, n);
 }
 
 /* The HID_XFER_PACKET of a feature or output report request; NULL when it is too short. */
-static PHID_XFER_PACKET xfer_packet(WDFREQUEST req, bool out)
+static PHID_XFER_PACKET xfer_packet(WDFREQUEST req, size_t len)
 {
-    WDF_REQUEST_PARAMETERS params;
-    size_t len;
-
-    WDF_REQUEST_PARAMETERS_INIT(&params);
-    WdfRequestGetParameters(req, &params);
-    len = out ? params.Parameters.DeviceIoControl.OutputBufferLength
-              : params.Parameters.DeviceIoControl.InputBufferLength;
     return len < sizeof(HID_XFER_PACKET) ? NULL
                                           : (PHID_XFER_PACKET)WdfRequestWdmGetIrp(req)->UserBuffer;
 }
@@ -232,8 +234,6 @@ void mtp_internal_ioctl(WDFQUEUE queue, WDFREQUEST req, size_t out_len, size_t i
     size_t n = 0;
     NTSTATUS status;
 
-    UNREFERENCED_PARAMETER(out_len);
-    UNREFERENCED_PARAMETER(in_len);
     switch (code) {
         case IOCTL_HID_GET_DEVICE_DESCRIPTOR:
             status = copy_out(req, &desc, sizeof(desc));
@@ -249,17 +249,17 @@ void mtp_internal_ioctl(WDFQUEUE queue, WDFREQUEST req, size_t out_len, size_t i
             return;
         case IOCTL_HID_WRITE_REPORT:
         case IOCTL_HID_SET_OUTPUT_REPORT:
-            p = xfer_packet(req, false);
+            p = xfer_packet(req, in_len);
             status = p ? write_leds(d, p) : STATUS_INVALID_PARAMETER;
             break;
         case IOCTL_HID_GET_FEATURE:
-            p = xfer_packet(req, true);
+            p = xfer_packet(req, out_len);
             status = p ? get_feature(d, p, &n) : STATUS_INVALID_PARAMETER;
             if (NT_SUCCESS(status))
                 WdfRequestSetInformation(req, n);
             break;
         case IOCTL_HID_SET_FEATURE:
-            p = xfer_packet(req, false);
+            p = xfer_packet(req, in_len);
             status = p ? set_feature(d, p) : STATUS_INVALID_PARAMETER;
             break;
         case IOCTL_HID_GET_STRING:

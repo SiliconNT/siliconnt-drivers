@@ -1704,10 +1704,10 @@ static void filter_resources(PANS_ADAPTER a, PSTOR_FILTER_RESOURCE_REQUIREMENTS 
     if (eval_dsd(a, &out, &got) != SP_RETURN_FOUND) {
         ans_log("resources: _DSD could not be evaluated: no interrupt kept");
     } else {
-        enum ans_dsd_result r = ans_dsd_parse(out, got, &dsd);
+        enum coproc_dsd_result r = ans_dsd_parse(out, got, &dsd);
 
         StorPortFreePool(a, out);
-        if (r != ANS_DSD_OK) {
+        if (r != COPROC_DSD_OK) {
             ans_log("resources: _DSD (%u bytes) not understood (%d): no interrupt kept", got, r);
         } else {
             keep = dsd.line;
@@ -2001,14 +2001,14 @@ static ULONG read_dsd(PANS_ADAPTER a, struct ans_dsd *dsd)
     PVOID out = NULL;
     ULONG got = 0;
     ULONG status;
-    enum ans_dsd_result r;
+    enum coproc_dsd_result r;
 
     status = eval_dsd(a, &out, &got);
     if (status != SP_RETURN_FOUND)
         return status;
     r = ans_dsd_parse(out, got, dsd);
     StorPortFreePool(a, out);
-    if (r != ANS_DSD_OK) {
+    if (r != COPROC_DSD_OK) {
         ans_log("find: _DSD (%u bytes) not understood (%d)", got, r);
         return SP_RETURN_BAD_CONFIG;
     }

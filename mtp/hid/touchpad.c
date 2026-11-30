@@ -55,14 +55,11 @@ bool mtp_tp_dims_parse(const uint8_t *d, size_t len, struct mtp_tp_dims *dims)
            dims->max_y > dims->min_y;
 }
 
-/* The number of fingers of a frame; false when it is not one. */
-static bool frame_fingers(const uint8_t *frame, size_t len, uint32_t *n)
+bool mtp_tp_frame_ok(const uint8_t *frame, size_t len)
 {
-    if (len < FRAME_HEADER || frame[0] != MTP_TP_FRAME_REPORT ||
-        (len - FRAME_HEADER) % FRAME_FINGER)
-        return false;
-    *n = frame[FRAME_FINGERS];
-    return *n <= (len - FRAME_HEADER) / FRAME_FINGER;
+    return len >= FRAME_HEADER && frame[0] == MTP_TP_FRAME_REPORT &&
+           (len - FRAME_HEADER) % FRAME_FINGER == 0 &&
+           frame[FRAME_FINGERS] <= (len - FRAME_HEADER) / FRAME_FINGER;
 }
 
 static const uint8_t *finger(const uint8_t *frame, uint32_t i)
@@ -102,17 +99,17 @@ static bool is_down(const struct mtp_tp_contact *now, uint32_t nows, uint8_t id)
     return false;
 }
 
-size_t mtp_hid_touchpad(const uint8_t *frame, size_t len, const struct mtp_tp_dims *dims,
-                        bool surface, bool button, struct mtp_tp_state *st, uint8_t *report)
+bool mtp_hid_touchpad(const uint8_t *frame, const struct mtp_tp_dims *dims, bool surface,
+                      bool button, struct mtp_tp_state *st, uint8_t *report)
 {
     struct mtp_tp_contact now[MTP_HID_CONTACTS];
     bool confident[MTP_HID_CONTACTS];
-    uint32_t n, nows = 0, count = 0;
+    uint32_t nows = 0, count = 0;
     uint32_t scan;
 
-    if (!frame_fingers(frame, len, &n) || (!surface && !button))
-        return 0;
-    for (uint32_t i = 0; i < n && nows < MTP_HID_CONTACTS; i++) {
+    if (!surface && !button)
+        return false;
+    for (uint32_t i = 0; i < frame[FRAME_FINGERS] && nows < MTP_HID_CONTACTS; i++) {
         const uint8_t *f = finger(frame, i);
 
         if (!on_surface(f))
@@ -128,7 +125,7 @@ size_t mtp_hid_touchpad(const uint8_t *frame, size_t len, const struct mtp_tp_di
         report[i] = 0;
     report[0] = MTP_HID_ID_TOUCHPAD;
     if (surface) {
-        for (uint32_t i = 0; i < st->downs && count < MTP_HID_CONTACTS; i++) {
+        for (uint32_t i = 0; i < st->downs; i++) {
             if (!is_down(now, nows, st->down[i].id))
                 put_contact(report, count++, true, false, &st->down[i]);
         }
@@ -145,7 +142,7 @@ size_t mtp_hid_touchpad(const uint8_t *frame, size_t len, const struct mtp_tp_di
     report[2 + 6 * MTP_HID_CONTACTS] = (uint8_t)(scan >> 8);
     report[3 + 6 * MTP_HID_CONTACTS] = (uint8_t)count;
     report[4 + 6 * MTP_HID_CONTACTS] = (uint8_t)(button && (frame[FRAME_BUTTONS] & 1));
-    return MTP_HID_TOUCHPAD_LEN;
+    return true;
 }
 
 /* Whole counts out of the movement not yet sent; the rest stays for the next report. */
@@ -158,14 +155,11 @@ static uint8_t take(int32_t *left)
     return (uint8_t)(int8_t)c;
 }
 
-size_t mtp_hid_mouse(const uint8_t *frame, size_t len, struct mtp_tp_state *st, uint8_t *report)
+void mtp_hid_mouse(const uint8_t *frame, struct mtp_tp_state *st, uint8_t *report)
 {
     const uint8_t *first = NULL;
-    uint32_t n;
 
-    if (!frame_fingers(frame, len, &n))
-        return 0;
-    for (uint32_t i = 0; i < n && !first; i++) {
+    for (uint32_t i = 0; i < frame[FRAME_FINGERS] && !first; i++) {
         if (on_surface(finger(frame, i)))
             first = finger(frame, i);
     }
@@ -184,19 +178,15 @@ size_t mtp_hid_mouse(const uint8_t *frame, size_t len, struct mtp_tp_state *st, 
     report[1] = frame[FRAME_BUTTONS] & 1;
     report[2] = take(&st->mouse_x);
     report[3] = take(&st->mouse_y);
-    return MTP_HID_MOUSE_LEN;
 }
 
-bool mtp_tp_frames_lost(struct mtp_tp_seq *seq, const uint8_t *frame, size_t len)
+bool mtp_tp_frames_lost(struct mtp_tp_seq *seq, const uint8_t *frame)
 {
-    uint32_t n;
     bool lost;
 
-    if (!frame_fingers(frame, len, &n))
-        return false;
     lost = seq->seen && seq->fingers != 0 && (uint8_t)(seq->counter + 1) != frame[FRAME_COUNTER];
     seq->seen = true;
     seq->counter = frame[FRAME_COUNTER];
-    seq->fingers = (uint8_t)n;
+    seq->fingers = frame[FRAME_FINGERS];
     return lost;
 }

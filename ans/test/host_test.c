@@ -1204,14 +1204,14 @@ static void test_dsd(void)
     struct ans_dsd d;
 
     build_dsd(&a, true, 3);
-    CHECK(ans_dsd_parse(a.b, a.n, &d) == ANS_DSD_OK);
+    CHECK(ans_dsd_parse(a.b, a.n, &d) == COPROC_DSD_OK);
     CHECK(d.sart_version == 3 && d.secure_bar);
     CHECK(d.range[ANS_RGN_NVME] == 8 && d.range[ANS_RGN_ASC] == 0 &&
           d.range[ANS_RGN_SART] == 12 && d.range[ANS_RGN_PMGR] == 14);
     CHECK(d.line[ANS_LINE_NVME] == 4 && d.line[ANS_LINE_MBOX] == 2);
 
     build_dsd(&a, false, 2);
-    CHECK(ans_dsd_parse(a.b, a.n, &d) == ANS_DSD_OK);
+    CHECK(ans_dsd_parse(a.b, a.n, &d) == COPROC_DSD_OK);
     CHECK(d.sart_version == 2 && !d.secure_bar);
 
     /* too small a buffer: ACPI says in the header how much it needs */

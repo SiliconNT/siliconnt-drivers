@@ -1329,6 +1329,25 @@ static void execute_scsi(PANS_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
     kick_worker(a);
 }
 
+/* A request protocol.c refused. For SRB_FUNCTION_IO_CONTROL the SRB_IO_CONTROL header says
+ * which request it was: its Signature and ControlCode. */
+static void log_refused_protocol(PSCSI_REQUEST_BLOCK srb, UCHAR status)
+{
+    const SRB_IO_CONTROL *ioc = srb->DataBuffer;
+    char sig[sizeof(ioc->Signature) + 1];
+
+    if (srb->Function != SRB_FUNCTION_IO_CONTROL || !ioc ||
+        srb->DataTransferLength < sizeof(SRB_IO_CONTROL)) {
+        ans_log("protocol: function 0x%02x answered with SRB status 0x%02x", srb->Function,
+                status);
+        return;
+    }
+    StorPortCopyMemory(sig, (PVOID)ioc->Signature, sizeof(ioc->Signature));
+    sig[sizeof(ioc->Signature)] = 0;
+    ans_log("protocol: function 0x%02x, signature \"%s\", control code 0x%x answered with SRB "
+            "status 0x%02x", srb->Function, sig, ioc->ControlCode, status);
+}
+
 /* SRB_FUNCTION_IO_CONTROL and _PROTOCOL_COMMAND: decided under the lock, run by the worker. */
 static BOOLEAN sync_start_protocol(PVOID dev, PVOID context)
 {
@@ -1363,8 +1382,7 @@ static BOOLEAN sync_start_protocol(PVOID dev, PVOID context)
     if (r->srb_status != SRB_STATUS_SUCCESS) {
         ans_log_add(ANS_LC_PASSTHROUGH_REFUSED, 1);
         if (log_quota(&g_logged_unknown, LOG_CAP_UNKNOWN))
-            ans_log("protocol: function 0x%02x answered with SRB status 0x%02x", srb->Function,
-                    r->srb_status);
+            log_refused_protocol(srb, r->srb_status);
     }
     complete(a, srb, r->srb_status);
     return TRUE;

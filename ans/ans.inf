@@ -11,7 +11,7 @@ Class       = SCSIAdapter
 ClassGuid   = {4D36E97B-E325-11CE-BFC1-08002BE10318}
 Provider    = %SiliconNT%
 CatalogFile = ans.cat
-DriverVer   = 11/24/2026,0.5.0.0
+DriverVer   = 11/30/2026,0.6.0.0
 PnpLockdown = 1
 
 [SourceDisksNames]
@@ -46,6 +46,11 @@ StartType      = 0               ; SERVICE_BOOT_START
 ErrorControl   = 1               ; SERVICE_ERROR_NORMAL
 ServiceBinary  = %13%\ans.sys
 LoadOrderGroup = SCSI Miniport
+AddReg         = Ans_Service_AddReg
+
+; Bit 0: BypassIO. Bit 1, forwarded I/O, stays off (stornvme.inf turns both on with 3).
+[Ans_Service_AddReg]
+HKR, Parameters, StorageSupportedFeatures, 0x00010001, 0x1 ; REG_DWORD
 
 [Ans_EventLog]
 AddReg = Ans_EventLog_AddReg

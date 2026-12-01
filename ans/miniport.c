@@ -80,6 +80,10 @@
 /* How long the worker gives a command of its own when the request names no time. */
 #define WORKER_TIMEOUT_US (10u * 1000000u)
 
+/* How long the crash dump's copy waits for each flush before it brings the controller down. */
+#define DUMP_FLUSH_US   (10u * 1000000u)
+#define DUMP_POLL_US    1000u
+
 /* The admin commands stornvme sends at every start, and how long it waits for each. */
 #define START_COMMAND_US        (10u * 1000000u)
 #define NVME_ADMIN_IDENTIFY     0x06
@@ -1002,7 +1006,7 @@ static void mark_failed(PANS_ADAPTER a, USHORT code, PWSTR what)
 static bool recover_controller(PANS_ADAPTER a, const char *why, enum ans_identify identify)
 {
     PSCSI_REQUEST_BLOCK resets;
-    bool restart, up = false;
+    bool restart, failed, up = false;
     int r = ANS_OK;
 
     ans_log("recover: %s", why);
@@ -1030,6 +1034,9 @@ static bool recover_controller(PANS_ADAPTER a, const char *why, enum ans_identif
     } else if (a->phase == ANS_PHASE_RECOVERING) {
         set_phase(a, ANS_PHASE_STOPPED);
     }
+    /* a stop, removal or D3 that cut the start short is no failure of the device */
+    failed = r != ANS_OK && a->phase != ANS_PHASE_PNP_STOPPING &&
+             a->phase != ANS_PHASE_POWERED_DOWN;
     resets = a->resets;
     a->resets = NULL;
     a->recover = false;
@@ -1044,7 +1051,7 @@ static bool recover_controller(PANS_ADAPTER a, const char *why, enum ans_identif
     }
     StorPortResume(a);
     ans_log("recover: %s", up ? "the controller is up again" : "the controller is down");
-    if (r != ANS_OK) {
+    if (failed) {
         ans_log_add(ANS_LC_RECOVERIES_FAILED, 1);
         mark_failed(a, (USHORT)-r, L"Controller reset failed");
     }
@@ -1155,6 +1162,8 @@ struct start {
     PSCSI_REQUEST_BLOCK srb;
     PSTOR_SCATTER_GATHER_LIST sg;
     bool to_worker;
+    bool inquired;       /* a standard INQUIRY was answered: unit is its LUN */
+    STOR_ADDR_BTL8 unit;
 };
 
 static int send_io(PANS_ADAPTER a, PSCSI_REQUEST_BLOCK srb, PSTOR_SCATTER_GATHER_LIST sg,
@@ -1242,6 +1251,11 @@ static BOOLEAN sync_start_scsi(PVOID dev, PVOID context)
     action = r->action;
     switch (action) {
         case ANS_SCSI_COMPLETE:
+            st->inquired = r->opcode == 0x12 && !(srb->Cdb[1] & 1) &&
+                           r->srb_status == ANS_SRB_SUCCESS;
+            st->unit.Path = srb->PathId;
+            st->unit.Target = srb->TargetId;
+            st->unit.Lun = srb->Lun;
             finish(a, srb, r);
             return TRUE;
         case ANS_SCSI_ADMIN:
@@ -1279,14 +1293,37 @@ static BOOLEAN sync_start_scsi(PVOID dev, PVOID context)
     return TRUE;
 }
 
+/*
+ * BypassIO for the LUN, after every standard INQUIRY answered, as stornvme
+ * (FormInquiryStandardData 0x14001a1f0). Storport takes a lock of its own to find the unit
+ * (StorpSetUnitAttributes 0x140060b68), so not under the interrupt lock; it reads only the
+ * address's type, length, path, target and LUN. Forwarded I/O stays off: the service key's
+ * StorageSupportedFeatures is 1 (ans.inf).
+ */
+static void allow_bypass_io(PANS_ADAPTER a, STOR_ADDR_BTL8 *unit)
+{
+    STOR_UNIT_ATTRIBUTES attr;
+    ULONG status;
+
+    RtlZeroMemory(&attr, sizeof(attr));
+    attr.BypassIOSupported = 1;
+    status = StorPortSetUnitAttributes(a, (PSTOR_ADDRESS)unit, attr);
+    if (status != STOR_STATUS_SUCCESS)
+        ans_log("disk: BypassIO for LUN %u not set (0x%x)", unit->Lun, status);
+}
+
 static void execute_scsi(PANS_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
 {
     struct start st;
 
+    RtlZeroMemory(&st, sizeof(st));
     st.srb = srb;
     st.sg = srb->DataTransferLength ? StorPortGetScatterGatherList(a, srb) : NULL;
-    st.to_worker = false;
+    st.unit.Type = STOR_ADDRESS_TYPE_BTL8;
+    st.unit.AddressLength = STOR_ADDR_BTL8_ADDRESS_LENGTH;
     StorPortSynchronizeAccess(a, sync_start_scsi, &st);
+    if (st.inquired)
+        allow_bypass_io(a, &st.unit);
     if (st.to_worker)
         to_worker(a, srb, ANS_JOB_SCSI);
     kick_worker(a);
@@ -1655,6 +1692,13 @@ static void stop_for_pnp(PANS_ADAPTER a)
         a->resets = ext_of(srb)->next;
         complete(a, srb, SRB_STATUS_SUCCESS);
     }
+    /* requests that came for the worker after it went idle: no worker runs any more */
+    while (a->queue_head) {
+        PSCSI_REQUEST_BLOCK srb = a->queue_head;
+        a->queue_head = ext_of(srb)->next;
+        complete(a, srb, SRB_STATUS_BUS_RESET);
+    }
+    a->queue_tail = NULL;
     a->recover = false;
     copy_stats(a);
     s = ans_get_state(&a->core);
@@ -2194,12 +2238,74 @@ static bool handoff_ok(const struct ans_handoff *h)
     return true;
 }
 
+/* The flush the crash dump's copy waits for; other completions are the normal copy's. */
+struct dump_flush {
+    uint16_t tag;
+    bool done;
+    int status;
+};
+
+static void dump_flush_done(void *ctx, uint16_t tag, int status)
+{
+    struct dump_flush *f = ctx;
+
+    if (tag == f->tag) {
+        f->done = true;
+        f->status = status;
+    }
+}
+
+/*
+ * The crash dump's copy, before it brings the controller down: what the disk's volatile
+ * cache holds reaches the medium, every namespace the normal copy had as a LUN, one at a
+ * time, polling. The NVMe shutdown does not promise it (ans_core.h). Tags the normal copy
+ * left in flight are refused (ANS_ERR_BUSY) and the next one is tried; their completions
+ * are taken and dropped. A flush that fails or does not end in DUMP_FLUSH_US is only
+ * logged: the controller is brought down anyway.
+ */
+static void dump_flush_all(PANS_ADAPTER a)
+{
+    const struct ans_info *info = ans_get_info(&a->core);
+
+    if (ans_get_state(&a->core) != ANS_READY) {
+        ans_log("dump: no flush, controller %s", ans_state_name(ans_get_state(&a->core)));
+        return;
+    }
+    for (uint32_t nsid = 1; nsid <= info->nn && nsid <= ANS_MAX_LUNS; nsid++) {
+        struct dump_flush f = {0};
+        uint32_t waited = 0;
+        int r;
+
+        if (!ans_get_ns(&a->core, nsid))
+            continue;
+        while ((r = ans_flush(&a->core, f.tag, nsid)) == ANS_ERR_BUSY &&
+               f.tag + 1 < ANS_IO_DEPTH)
+            f.tag++;
+        if (r != ANS_OK) {
+            ans_log("dump: flush of namespace %u not sent (%d)", nsid, r);
+            continue;
+        }
+        while (!f.done && ans_get_state(&a->core) == ANS_READY && waited < DUMP_FLUSH_US) {
+            StorPortStallExecution(DUMP_POLL_US);
+            waited += DUMP_POLL_US;
+            ans_isr(&a->core, dump_flush_done, &f);
+            ans_mbox_service(&a->core);
+        }
+        if (!f.done)
+            ans_log("dump: flush of namespace %u did not end in %u ms, controller %s", nsid,
+                    waited / 1000, ans_state_name(ans_get_state(&a->core)));
+        else if (!ans_nvme_ok(f.status))
+            ans_log("dump: flush of namespace %u failed (0x%x)", nsid, f.status);
+    }
+}
+
 /*
  * HwFindAdapter of the crash dump's copy, called at the crash on one processor with
- * interrupts off. The controller is brought down the normal way (queues deleted, NVMe
- * shutdown, CC.EN off, the coprocessor asleep, RUN off, the reset) from wherever the normal
- * copy left it, and up again with what stornvme sends in its crash dump mode, in the normal
- * copy's memory, all polling (findings/0093, findings/0119, findings/0092). No dump when the
+ * interrupts off. What the disk's cache holds is flushed first (dump_flush_all()). The
+ * controller is then brought down the normal way (queues deleted, NVMe shutdown, CC.EN
+ * off, the coprocessor asleep, RUN off, the reset) from wherever the normal copy left it,
+ * and up again with what stornvme sends in its crash dump mode, in the normal copy's
+ * memory, all polling (findings/0093, findings/0119, findings/0092). No dump when the
  * coprocessor does not go to sleep (it would not start again, R47) or the controller does
  * not come up. Hibernation and resume: refused; marking the dump stack's memory for
  * hibernation: nothing touched.
@@ -2233,6 +2339,7 @@ static ULONG dump_find(PANS_ADAPTER a, PPORT_CONFIGURATION_INFORMATION config)
 
     set_phase(a, ANS_PHASE_STARTING);
     ans_takeover(&a->core, h->core, &a->env);
+    dump_flush_all(a);
     ans_stop(&a->core);
     a->config.ioq_registers = h->ioq_registers;
     a->config.sart_version = h->sart_version;

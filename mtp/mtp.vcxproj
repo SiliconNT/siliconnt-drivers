@@ -48,7 +48,6 @@
     <ClCompile Include="env_kmdf.c" />
     <ClCompile Include="hidio.c" />
     <ClCompile Include="trackpad.c" />
-    <ClCompile Include="log.c" />
     <ClCompile Include="dsd.c" />
     <ClCompile Include="proto.c" />
     <ClCompile Include="fwfile.c" />
@@ -60,6 +59,7 @@
     <ClCompile Include="..\coproc\asc.c" />
     <ClCompile Include="..\coproc\rtkit.c" />
     <ClCompile Include="..\coproc\acpi_dsd.c" />
+    <ClCompile Include="..\coproc\memlog.c" />
     <Inf Include="mtp.inf" />
     <FilesToPackage Include="$(TargetPath)" />
   </ItemGroup>

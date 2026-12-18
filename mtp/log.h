@@ -1,29 +1,14 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * The MTP driver's log, the way the disk driver keeps its own (../ans/log.h): a page of
- * counters and a ring of text lines in nonpaged memory, readable without a debugger from a
- * copy of the machine's physical memory taken after the guest is stopped, or with the
- * debugger (dx *mtp!g_mtp_log).
- *
- * The memory is taken in DriverEntry and given back when the driver unloads, unless a
- * start of the device failed meanwhile: then it stays, so the log outlives the driver.
- *
- * Layout, version 1, as ../ans/log.h with the marker "SiliconNTmtpLog1", MTP_LOG_TEXT_PAGES
- * text pages and the counters of enum mtp_log_counter. Each line: "[sssss.uuuuuu] text\n",
- * seconds and microseconds since the driver was loaded. Lines are also sent to an attached
- * kernel debugger, prefixed "mtp: ".
+ * The MTP driver's log: ../coproc/memlog.h with the name "mtp" (marker "SiliconNTmtpLog1"),
+ * MTP_LOG_TEXT_PAGES text pages and the counters of enum mtp_log_counter. The driver keeps
+ * the log when a start of the device failed.
  */
 #ifndef MTP_LOG_H
 #define MTP_LOG_H
 
-#include <stdarg.h>
+#include "../coproc/memlog.h"
 
-#include "../coproc/coproc_env.h"
-
-#define MTP_LOG_VERSION    1
-#define MTP_LOG_PAGE       4096u
-#define MTP_LOG_HEAD       48u
-#define MTP_LOG_PAGE_TEXT  (MTP_LOG_PAGE - MTP_LOG_HEAD)
 #define MTP_LOG_TEXT_PAGES 16u /* about 63 KiB of text */
 
 /* The counters. Only ever added to, but for the "latest" ones; never reset. */
@@ -49,21 +34,13 @@ enum mtp_log_counter {
     MTP_LOG_COUNTERS
 };
 
-/* DriverEntry, PASSIVE_LEVEL: takes the memory; false when there is none. */
-bool mtp_log_init(void);
+/* For DriverEntry's coproc_memlog_init(). */
+#define MTP_LOG_DESC {"mtp", MTP_LOG_TEXT_PAGES, MTP_LOG_COUNTERS, MTP_LC_LINES}
 
-/* A start failed: the log stays when the driver unloads. */
-void mtp_log_keep(void);
-
-/* The driver unloads. */
-void mtp_log_release(void);
-
-/* One line; the text without the newline. Any IRQL. */
-void mtp_log(const char *fmt, ...);
-void mtp_vlog(const char *fmt, va_list ap);
-
-/* Counters, any IRQL. */
-void mtp_log_add(enum mtp_log_counter c, long n);
-void mtp_log_set(enum mtp_log_counter c, long v);
+#define mtp_log      coproc_memlog_line
+#define mtp_vlog     coproc_memlog_vline
+#define mtp_log_keep coproc_memlog_keep
+#define mtp_log_add  coproc_memlog_add
+#define mtp_log_set  coproc_memlog_set
 
 #endif

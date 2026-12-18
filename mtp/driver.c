@@ -690,20 +690,21 @@ static NTSTATUS mtp_device_add(WDFDRIVER driver, PWDFDEVICE_INIT init)
 static void mtp_unload(WDFDRIVER driver)
 {
     UNREFERENCED_PARAMETER(driver);
-    mtp_log_release();
+    coproc_memlog_release();
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry)
 {
     WDF_DRIVER_CONFIG config;
     NTSTATUS status;
+    static const struct coproc_memlog_desc log = MTP_LOG_DESC;
 
-    if (!mtp_log_init())
+    if (!coproc_memlog_init(&log))
         return STATUS_INSUFFICIENT_RESOURCES;
     WDF_DRIVER_CONFIG_INIT(&config, mtp_device_add);
     config.EvtDriverUnload = mtp_unload;
     status = WdfDriverCreate(driver, registry, WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);
     if (!NT_SUCCESS(status))
-        mtp_log_release();
+        coproc_memlog_release();
     return status;
 }

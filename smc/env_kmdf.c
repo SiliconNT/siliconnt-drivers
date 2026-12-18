@@ -72,33 +72,6 @@ void coproc_env_rmb(struct coproc_env *env)
     __dmb(_ARM64_BARRIER_OSHLD);
 }
 
-/*
- * A line to an attached kernel debugger, prefixed "smc: ". DbgPrintEx may be called at
- * any IRQL up to DIRQL as long as the format has no Unicode conversions.
- */
-static void smc_vlog(const char *fmt, va_list ap)
-{
-    char line[200];
-    size_t n = 0;
-
-    while (fmt[n] && n < sizeof(line) - 2) {
-        line[n] = fmt[n];
-        n++;
-    }
-    line[n] = '\n';
-    line[n + 1] = '\0';
-    vDbgPrintExWithPrefix("smc: ", DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, line, ap);
-}
-
-void smc_log(const char *fmt, ...)
-{
-    va_list ap;
-
-    va_start(ap, fmt);
-    smc_vlog(fmt, ap);
-    va_end(ap);
-}
-
 void coproc_env_log(struct coproc_env *env, const char *fmt, ...)
 {
     va_list ap;

@@ -16,6 +16,7 @@
 #include <wdf.h>
 
 #include "../coproc/rtkit.h"
+#include "log.h"
 
 struct coproc_env {
     WDFINTERRUPT irq; /* the mailbox's "message received" line, "smc-2" */
@@ -55,6 +56,5 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(SMC_DEVICE, smc_get)
 
 void smc_lock(PSMC_DEVICE d);
 void smc_unlock(PSMC_DEVICE d);
-void smc_log(const char *fmt, ...);
 
 #endif

@@ -40,6 +40,7 @@
 #define ACPI_METHOD_DSD ((ULONG)('_' | ('D' << 8) | ('S' << 16) | ('D' << 24)))
 
 DRIVER_INITIALIZE DriverEntry;
+static EVT_WDF_DRIVER_UNLOAD smc_unload;
 static EVT_WDF_DRIVER_DEVICE_ADD smc_device_add;
 static EVT_WDF_DEVICE_PREPARE_HARDWARE smc_prepare_hardware;
 static EVT_WDF_DEVICE_RELEASE_HARDWARE smc_release_hardware;
@@ -49,6 +50,13 @@ static EVT_WDF_DEVICE_D0_EXIT_PRE_INTERRUPTS_DISABLED smc_d0_exit;
 static EVT_WDF_INTERRUPT_ISR smc_isr;
 static EVT_WDF_INTERRUPT_DPC smc_dpc;
 static EVT_WDF_IO_QUEUE_IO_INTERNAL_DEVICE_CONTROL smc_internal_ioctl;
+
+/* Every change of state goes through here, so the log's counter follows. */
+static void smc_set_state(PSMC_DEVICE d, enum smc_state s)
+{
+    d->state = s;
+    smc_log_set(SMC_LC_STATE, s);
+}
 
 /* --------------------------------------------------------------------------------- */
 /* The coprocessor layer's callbacks; under the lock                                  */
@@ -90,10 +98,10 @@ static void smc_recv(void *ctx, uint8_t ep, uint64_t msg)
     if (d->state == SMC_INITIALIZING) {
         if (smc_region_holds(d->sram_pa, d->sram_size, msg, sizeof(ULONG))) {
             d->shmem = msg;
-            d->state = SMC_READY;
+            smc_set_state(d, SMC_READY);
         } else if (smc_msg_type(msg) != SMC_MSG_NOTIFICATION) {
             smc_log("shared area at %016llx is not in smc-region", (unsigned long long)msg);
-            d->state = SMC_BROKEN;
+            smc_set_state(d, SMC_BROKEN);
         }
         return;
     }
@@ -161,26 +169,28 @@ static NTSTATUS smc_d0_entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
     UNREFERENCED_PARAMETER(previous);
     smc_lock(d);
     coproc_rtkit_init(&d->rtk);
-    d->state = SMC_STARTING;
+    smc_set_state(d, SMC_STARTING);
     r = coproc_rtkit_boot(&d->rtk);
     if (r != COPROC_OK) {
         smc_log("start: RTKit did not boot (%d)", r);
-        d->state = SMC_BROKEN;
+        smc_set_state(d, SMC_BROKEN);
     } else {
-        d->state = SMC_INITIALIZING;
+        smc_set_state(d, SMC_INITIALIZING);
         d->id = 0;
         d->reply_due = FALSE;
         if (!coproc_rtkit_start_ep(&d->rtk, SMC_ENDPOINT) ||
             !coproc_rtkit_send(&d->rtk, SMC_ENDPOINT, smc_msg_initialize(d->id)) ||
             !smc_wait(d, initialized)) {
             smc_log("start: no shared area");
-            d->state = SMC_BROKEN;
+            smc_set_state(d, SMC_BROKEN);
         }
     }
     ready = d->state == SMC_READY;
     smc_unlock(d);
     if (ready)
         smc_log("start: shared area at %016llx", (unsigned long long)d->shmem);
+    else
+        smc_log_keep();
     return ready ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
 }
 
@@ -191,11 +201,11 @@ static NTSTATUS smc_d0_exit(WDFDEVICE device, WDF_POWER_DEVICE_STATE target)
 
     smc_lock(d);
     if (d->rtk.booted) {
-        d->state = SMC_STOPPING;
+        smc_set_state(d, SMC_STOPPING);
         r = coproc_rtkit_quiesce(&d->rtk);
     }
     coproc_rtkit_free(&d->rtk);
-    d->state = SMC_OFF;
+    smc_set_state(d, SMC_OFF);
     smc_unlock(d);
     smc_log("stop (WDF_POWER_DEVICE_STATE %d): %s (%d)", target,
             r == COPROC_OK ? "quiesced" : "not quiesced", r);
@@ -213,6 +223,7 @@ static BOOLEAN smc_isr(WDFINTERRUPT irq, ULONG message)
     UNREFERENCED_PARAMETER(message);
     if (!coproc_rtkit_drain(&d->rtk))
         return FALSE;
+    smc_log_add(SMC_LC_IRQS, 1);
     WdfInterruptQueueDpcForIsr(irq);
     return TRUE;
 }
@@ -225,6 +236,9 @@ static void smc_dpc(WDFINTERRUPT irq, WDFOBJECT device)
     smc_lock(d);
     if (d->state == SMC_INITIALIZING || d->state == SMC_READY)
         coproc_rtkit_service(&d->rtk, true);
+    smc_log_set(SMC_LC_RTKIT_IGNORED, (long)d->rtk.ignored);
+    smc_log_set(SMC_LC_RTKIT_REFUSED, (long)d->rtk.refused);
+    smc_log_set(SMC_LC_MBOX_LOST, (long)d->rtk.asc.lost_all);
     smc_unlock(d);
     KeSetEvent(&d->env.wake, IO_NO_INCREMENT, FALSE);
 }
@@ -255,6 +269,7 @@ static NTSTATUS smc_write_key(PSMC_DEVICE d, ULONG key, ULONG value)
         status = STATUS_SUCCESS;
     d->reply_due = FALSE;
     smc_unlock(d);
+    smc_log_add(NT_SUCCESS(status) ? SMC_LC_WRITES : SMC_LC_WRITES_FAILED, 1);
     smc_log("write %08x = %08x: 0x%08x", key, value, status);
     return status;
 }
@@ -344,7 +359,7 @@ static NTSTATUS read_places(WDFDEVICE device, struct smc_places *p)
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS smc_prepare_hardware(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST translated)
+static NTSTATUS take_resources(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST translated)
 {
     PSMC_DEVICE d = smc_get(device);
     struct smc_places p;
@@ -395,6 +410,17 @@ static NTSTATUS smc_prepare_hardware(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRE
     }
     coproc_rtkit_bind(&d->rtk, &d->env, &d->asc, &smc_rtkit_ops, d);
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS smc_prepare_hardware(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST translated)
+{
+    NTSTATUS status = take_resources(device, raw, translated);
+
+    if (!NT_SUCCESS(status)) {
+        smc_log("resources: not taken (0x%08x)", status);
+        smc_log_keep();
+    }
+    return status;
 }
 
 /* The interrupt object goes with the device (WdfInterruptCreate's parent). */
@@ -449,10 +475,23 @@ static NTSTATUS smc_device_add(WDFDRIVER driver, PWDFDEVICE_INIT init)
     return WdfDeviceCreateDeviceInterface(device, &GUID_DEVINTERFACE_SILICONNT_SMC, NULL);
 }
 
+static void smc_unload(WDFDRIVER driver)
+{
+    UNREFERENCED_PARAMETER(driver);
+    smc_log_release();
+}
+
 NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry)
 {
     WDF_DRIVER_CONFIG config;
+    NTSTATUS status;
 
+    if (!smc_log_init())
+        return STATUS_INSUFFICIENT_RESOURCES;
     WDF_DRIVER_CONFIG_INIT(&config, smc_device_add);
-    return WdfDriverCreate(driver, registry, WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);
+    config.EvtDriverUnload = smc_unload;
+    status = WdfDriverCreate(driver, registry, WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);
+    if (!NT_SUCCESS(status))
+        smc_log_release();
+    return status;
 }

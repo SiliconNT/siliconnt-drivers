@@ -3,6 +3,8 @@
 ;
 ; Device: ACPI\SLNT0003, the SMC0 node of the SiliconNT firmware.
 ; KMDF function driver; other drivers write SMC keys through its device interface.
+; Boot-start, so that the SMC is up before mtp.sys (demand-start) starts: that driver looks
+; for the interface once, and without it there is no trackpad until the next restart.
 ;
 
 [Version]
@@ -11,7 +13,7 @@ Class       = System
 ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider    = %SiliconNT%
 CatalogFile = smc.cat
-DriverVer   = 11/29/2026,0.1.0.0
+DriverVer   = 12/18/2026,0.2.0.0
 PnpLockdown = 1
 
 [SourceDisksNames]
@@ -41,7 +43,7 @@ AddService = smc, 0x00000002, Smc_Service ; SPSVCINST_ASSOCSERVICE
 [Smc_Service]
 DisplayName   = %Smc.ServiceDesc%
 ServiceType   = 1               ; SERVICE_KERNEL_DRIVER
-StartType     = 3               ; SERVICE_DEMAND_START
+StartType     = 0               ; SERVICE_BOOT_START
 ErrorControl  = 1               ; SERVICE_ERROR_NORMAL
 ServiceBinary = %13%\smc.sys
 

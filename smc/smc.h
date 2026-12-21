@@ -32,7 +32,7 @@ enum smc_state {
     SMC_OFF = 0,      /* not started, or quiesced */
     SMC_STARTING,     /* RTKit boots: coproc_rtkit_boot() handles the messages */
     SMC_INITIALIZING, /* INITIALIZE sent, waiting for the shared area's address: the DPC */
-    SMC_READY,        /* keys can be written: the DPC */
+    SMC_READY,        /* keys can be read and written: the DPC */
     SMC_STOPPING,     /* RTKit quiesces: coproc_rtkit_quiesce() handles the messages */
     SMC_BROKEN,       /* the SMC did not start: nothing until the next start */
 };

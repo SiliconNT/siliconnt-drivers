@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * smc.sys: owns the SMC (ACPI\SLNT0003) and writes its keys for other drivers
+ * smc.sys: owns the SMC (ACPI\SLNT0003) and reads and writes its keys for other drivers
  * (smc_ioctl.h).
  *
  * Before the interrupt is connected (EvtDeviceD0Entry), what is waiting in the mailbox is
@@ -15,8 +15,9 @@
  * lie in "smc-region". Stop (EvtDeviceD0ExitPreInterruptsDisabled, also on the way to D3Final at
  * removal and shutdown): RTKit quiesces the SMC, as m1n1's smc_shutdown() does.
  *
- * Writing a key: the value goes into the shared area, then WRITE_KEY; the SMC has 500 ms to
- * answer. Notifications are taken and dropped.
+ * Keys: one command at a time, and the SMC has 500 ms to answer each. Reading a key asks for
+ * its information first, because the SMC refuses a read of any other size than the key's.
+ * Notifications are taken and dropped.
  */
 
 #include "smc.h"
@@ -96,7 +97,7 @@ static void smc_recv(void *ctx, uint8_t ep, uint64_t msg)
         return;
     }
     if (d->state == SMC_INITIALIZING) {
-        if (smc_region_holds(d->sram_pa, d->sram_size, msg, sizeof(ULONG))) {
+        if (smc_region_holds(d->sram_pa, d->sram_size, msg, SILICONNT_SMC_MAX_SIZE)) {
             d->shmem = msg;
             smc_set_state(d, SMC_READY);
         } else if (smc_msg_type(msg) != SMC_MSG_NOTIFICATION) {
@@ -244,10 +245,41 @@ static void smc_dpc(WDFINTERRUPT irq, WDFOBJECT device)
 }
 
 /* --------------------------------------------------------------------------------- */
-/* Writing a key                                                                       */
+/* Keys; PASSIVE_LEVEL, one command at a time                                          */
 
-static NTSTATUS smc_write_key(PSMC_DEVICE d, ULONG key, ULONG value)
+/* The shared area takes only aligned 32-bit accesses, as ../coproc/coproc_util.h says. */
+static volatile ULONG *shared_area(PSMC_DEVICE d)
 {
+    return (volatile ULONG *)(d->sram + (d->shmem - d->sram_pa));
+}
+
+static void shared_write(PSMC_DEVICE d, const UCHAR *data, ULONG size)
+{
+    for (ULONG i = 0; i < size; i += 4) {
+        ULONG w = 0;
+
+        RtlCopyMemory(&w, data + i, min(size - i, 4));
+        WRITE_REGISTER_ULONG(shared_area(d) + i / 4, w);
+    }
+}
+
+static void shared_read(PSMC_DEVICE d, UCHAR *data, ULONG size)
+{
+    for (ULONG i = 0; i < size; i += 4) {
+        ULONG w = READ_REGISTER_ULONG(shared_area(d) + i / 4);
+
+        RtlCopyMemory(data + i, &w, min(size - i, 4));
+    }
+}
+
+/*
+ * Sends one command and waits for its answer. data is what WRITE_KEY writes, and where the
+ * size bytes that READ_KEY and GET_KEY_INFO answer with go.
+ */
+static NTSTATUS smc_command(PSMC_DEVICE d, UINT8 type, ULONG key, UCHAR *data, ULONG size)
+{
+    ULONG asked = type == SMC_MSG_GET_KEY_INFO ? 0 : size;
+    UINT8 result = 0;
     NTSTATUS status;
 
     smc_lock(d);
@@ -255,42 +287,120 @@ static NTSTATUS smc_write_key(PSMC_DEVICE d, ULONG key, ULONG value)
         smc_unlock(d);
         return STATUS_DEVICE_NOT_READY;
     }
-    WRITE_REGISTER_ULONG((volatile ULONG *)(d->sram + (d->shmem - d->sram_pa)), value);
+    if (type == SMC_MSG_WRITE_KEY)
+        shared_write(d, data, size);
     coproc_env_wmb(&d->env);
     d->id = (d->id + 1) & 0xf;
     d->reply_due = TRUE;
-    if (!coproc_rtkit_send(&d->rtk, SMC_ENDPOINT, smc_msg_write_key(key, sizeof(value), d->id)))
+    if (!coproc_rtkit_send(&d->rtk, SMC_ENDPOINT, smc_msg_command(type, key, asked, d->id))) {
         status = STATUS_IO_DEVICE_ERROR;
-    else if (!smc_wait(d, answered))
+    } else if (!smc_wait(d, answered)) {
         status = STATUS_IO_TIMEOUT;
-    else if (smc_msg_result(d->reply) != 0)
-        status = STATUS_IO_DEVICE_ERROR;
-    else
-        status = STATUS_SUCCESS;
+    } else {
+        result = smc_msg_result(d->reply);
+        status = result == 0                      ? STATUS_SUCCESS
+                 : result == SMC_RESULT_NOT_FOUND ? STATUS_OBJECT_NAME_NOT_FOUND
+                                                  : STATUS_IO_DEVICE_ERROR;
+    }
     d->reply_due = FALSE;
+    if (NT_SUCCESS(status) && type == SMC_MSG_READ_KEY && size <= 4) {
+        ULONG value = smc_msg_value(d->reply);
+
+        RtlCopyMemory(data, &value, size);
+    } else if (NT_SUCCESS(status) && type != SMC_MSG_WRITE_KEY) {
+        shared_read(d, data, size);
+    }
     smc_unlock(d);
-    smc_log_add(NT_SUCCESS(status) ? SMC_LC_WRITES : SMC_LC_WRITES_FAILED, 1);
-    smc_log("write %08x = %08x: 0x%08x", key, value, status);
+    if (!NT_SUCCESS(status) && status != STATUS_OBJECT_NAME_NOT_FOUND)
+        smc_log("command 0x%02x, key %08x: 0x%08x, result 0x%02x", type, key, status, result);
     return status;
+}
+
+static NTSTATUS smc_key_info(PSMC_DEVICE d, ULONG key, struct siliconnt_smc_key_info *info)
+{
+    UCHAR raw[SMC_INFO_BYTES];
+    NTSTATUS status = smc_command(d, SMC_MSG_GET_KEY_INFO, key, raw, sizeof(raw));
+
+    if (!NT_SUCCESS(status))
+        return status;
+    info->type = smc_info_type(raw);
+    info->size = raw[SMC_INFO_SIZE];
+    info->flags = raw[SMC_INFO_FLAGS];
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS smc_read_key(PSMC_DEVICE d, ULONG key, struct siliconnt_smc_value *value)
+{
+    NTSTATUS status = smc_key_info(d, key, &value->info);
+
+    if (!NT_SUCCESS(status))
+        return status;
+    if (value->info.size == 0 || value->info.size > SILICONNT_SMC_MAX_SIZE)
+        return STATUS_INVALID_BUFFER_SIZE;
+    status = smc_command(d, SMC_MSG_READ_KEY, key, value->data, value->info.size);
+    if (NT_SUCCESS(status))
+        smc_swap(value->info.flags, value->data, value->info.size);
+    return status;
+}
+
+static NTSTATUS smc_write_key(PSMC_DEVICE d, ULONG key, UCHAR *data, ULONG size)
+{
+    NTSTATUS status;
+
+    if (size == 0 || size > SILICONNT_SMC_MAX_SIZE)
+        return STATUS_INVALID_BUFFER_SIZE;
+    status = smc_command(d, SMC_MSG_WRITE_KEY, key, data, size);
+    smc_log_add(NT_SUCCESS(status) ? SMC_LC_WRITES : SMC_LC_WRITES_FAILED, 1);
+    smc_log("write %08x, %u bytes: 0x%08x", key, size, status);
+    return status;
+}
+
+/* The key a request asks about, and where its answer goes: the same memory. */
+static NTSTATUS key_and_answer(WDFREQUEST request, ULONG *key, size_t size, PVOID *answer)
+{
+    ULONG *in;
+    NTSTATUS status = WdfRequestRetrieveInputBuffer(request, sizeof(*in), (PVOID *)&in, NULL);
+
+    if (!NT_SUCCESS(status))
+        return status;
+    *key = *in;
+    return WdfRequestRetrieveOutputBuffer(request, size, answer, NULL);
 }
 
 static void smc_internal_ioctl(WDFQUEUE queue, WDFREQUEST request, size_t out_len,
                                size_t in_len, ULONG code)
 {
     PSMC_DEVICE d = smc_get(WdfIoQueueGetDevice(queue));
-    struct siliconnt_smc_write_key *in;
+    struct siliconnt_smc_write *write;
+    size_t answered_with = 0;
+    PVOID answer;
+    ULONG key;
     NTSTATUS status;
 
     UNREFERENCED_PARAMETER(out_len);
     UNREFERENCED_PARAMETER(in_len);
-    if (code != IOCTL_SILICONNT_SMC_WRITE_KEY) {
-        WdfRequestComplete(request, STATUS_INVALID_DEVICE_REQUEST);
-        return;
+    switch (code) {
+        case IOCTL_SILICONNT_SMC_KEY_INFO:
+            answered_with = sizeof(struct siliconnt_smc_key_info);
+            status = key_and_answer(request, &key, answered_with, &answer);
+            if (NT_SUCCESS(status))
+                status = smc_key_info(d, key, answer);
+            break;
+        case IOCTL_SILICONNT_SMC_READ:
+            answered_with = sizeof(struct siliconnt_smc_value);
+            status = key_and_answer(request, &key, answered_with, &answer);
+            if (NT_SUCCESS(status))
+                status = smc_read_key(d, key, answer);
+            break;
+        case IOCTL_SILICONNT_SMC_WRITE:
+            status = WdfRequestRetrieveInputBuffer(request, sizeof(*write), (PVOID *)&write, NULL);
+            if (NT_SUCCESS(status))
+                status = smc_write_key(d, write->key, write->data, write->size);
+            break;
+        default:
+            status = STATUS_INVALID_DEVICE_REQUEST;
     }
-    status = WdfRequestRetrieveInputBuffer(request, sizeof(*in), (PVOID *)&in, NULL);
-    if (NT_SUCCESS(status))
-        status = smc_write_key(d, in->key, in->value);
-    WdfRequestComplete(request, status);
+    WdfRequestCompleteWithInformation(request, status, NT_SUCCESS(status) ? answered_with : 0);
 }
 
 /* --------------------------------------------------------------------------------- */
@@ -464,7 +574,7 @@ static NTSTATUS smc_device_add(WDFDRIVER driver, PWDFDEVICE_INIT init)
         return status;
     KeInitializeEvent(&smc_get(device)->env.wake, SynchronizationEvent, FALSE);
 
-    /* writing a key waits for the SMC: PASSIVE_LEVEL, one at a time */
+    /* a command waits for the SMC: PASSIVE_LEVEL, one at a time */
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queue, WdfIoQueueDispatchSequential);
     queue.EvtIoInternalDeviceControl = smc_internal_ioctl;
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);

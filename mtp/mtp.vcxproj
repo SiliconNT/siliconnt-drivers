@@ -60,6 +60,7 @@
     <ClCompile Include="..\coproc\rtkit.c" />
     <ClCompile Include="..\coproc\acpi_dsd.c" />
     <ClCompile Include="..\coproc\memlog.c" />
+    <ClCompile Include="..\smc\client.c" />
     <Inf Include="mtp.inf" />
     <FilesToPackage Include="$(TargetPath)" />
   </ItemGroup>

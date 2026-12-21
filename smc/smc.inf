@@ -2,7 +2,8 @@
 ; smc.inf - System Management Controller of Apple silicon Macs
 ;
 ; Device: ACPI\SLNT0003, the SMC0 node of the SiliconNT firmware.
-; KMDF function driver; other drivers write SMC keys through its device interface.
+; KMDF function driver; other drivers read and write SMC keys through its
+; device interface.
 ; Demand-start. mtp.sys needs the SMC up before it starts; the firmware's MTP0 node says so
 ; with _DEP, and Windows starts SMC0 first.
 ;
@@ -13,7 +14,7 @@ Class       = System
 ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider    = %SiliconNT%
 CatalogFile = smc.cat
-DriverVer   = 12/18/2026,0.4.0.0
+DriverVer   = 12/21/2026,0.5.0.0
 PnpLockdown = 1
 
 [SourceDisksNames]

@@ -1,18 +1,28 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * What the SMC driver offers other kernel-mode drivers: writing an SMC key.
+ * What the SMC driver offers other kernel-mode drivers: an SMC key's information, reading a
+ * key and writing one. client.h has these requests as functions.
  *
  * While the SMC is up, the driver's device interface GUID_DEVINTERFACE_SILICONNT_SMC is
- * enabled. A driver opens it as a remote I/O target and sends
- * IOCTL_SILICONNT_SMC_WRITE_KEY as an internal device control request, with a struct
- * siliconnt_smc_write_key as its input buffer and no output buffer. One request at a time
- * goes to the SMC; each completes once the SMC has answered, or after about 500 ms:
+ * enabled. A driver opens it as a remote I/O target and sends internal device control
+ * requests:
  *
- *   STATUS_SUCCESS            the SMC wrote the key
- *   STATUS_BUFFER_TOO_SMALL   the input buffer is smaller than the structure
- *   STATUS_DEVICE_NOT_READY   the SMC is not up
- *   STATUS_IO_TIMEOUT         the SMC did not answer in time; it may have written the key
- *   STATUS_IO_DEVICE_ERROR    the SMC refused the key, or the message could not be sent
+ *   IOCTL_SILICONNT_SMC_KEY_INFO  input: the key, a ULONG; output: struct
+ *                                 siliconnt_smc_key_info
+ *   IOCTL_SILICONNT_SMC_READ      input: the key, a ULONG; output: struct siliconnt_smc_value
+ *   IOCTL_SILICONNT_SMC_WRITE     input: struct siliconnt_smc_write; no output
+ *
+ * A key is its four characters, the first in the top byte: "gP1c" is 0x67503163. The driver
+ * does not restrict which keys are read or written, and does not interpret them. One request
+ * at a time goes to the SMC, which has 500 ms to answer; READ asks it twice:
+ *
+ *   STATUS_SUCCESS                the SMC did it
+ *   STATUS_OBJECT_NAME_NOT_FOUND  the SMC has no such key
+ *   STATUS_BUFFER_TOO_SMALL       a buffer is smaller than its structure
+ *   STATUS_INVALID_BUFFER_SIZE    the value is not 1 to SILICONNT_SMC_MAX_SIZE bytes long
+ *   STATUS_DEVICE_NOT_READY       the SMC is not up
+ *   STATUS_IO_TIMEOUT             the SMC did not answer in time; it may have written the key
+ *   STATUS_IO_DEVICE_ERROR        the SMC refused, or the message could not be sent
  *
  * Include <initguid.h> before this header in one source file to define the GUID.
  */
@@ -23,16 +33,37 @@
 DEFINE_GUID(GUID_DEVINTERFACE_SILICONNT_SMC, 0xf2f3d274, 0x2095, 0x4c59, 0x98, 0xc1, 0xa1, 0xfd,
             0xb1, 0xaf, 0x85, 0x91);
 
-#define IOCTL_SILICONNT_SMC_WRITE_KEY \
-    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
+/* 0x800 was the request that wrote 4 bytes, up to version 0.4; its structure was another. */
+#define IOCTL_SILICONNT_SMC_KEY_INFO \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_SILICONNT_SMC_READ \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_SILICONNT_SMC_WRITE \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x803, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+/* The longest value, as in macOS (SiliconNT findings/0260). */
+#define SILICONNT_SMC_MAX_SIZE 120u
+
+struct siliconnt_smc_key_info {
+    ULONG type;  /* four characters, as a key: "ui16" is 0x75693136 */
+    UCHAR size;  /* of the value, in bytes */
+    UCHAR flags; /* as the SMC gives them */
+};
 
 /*
- * key    the key's four characters, the first in the top byte: "gP1c" is 0x67503163
- * value  the 4 bytes written, little endian
+ * data holds info.size bytes. A value of 2 to 8 bytes is little endian, whatever the SMC's
+ * order for the key; a longer one is as the SMC gives it.
  */
-struct siliconnt_smc_write_key {
+struct siliconnt_smc_value {
+    struct siliconnt_smc_key_info info;
+    UCHAR data[SILICONNT_SMC_MAX_SIZE];
+};
+
+/* The size bytes of data are written as they are: the caller knows the key's byte order. */
+struct siliconnt_smc_write {
     ULONG key;
-    ULONG value;
+    ULONG size;
+    UCHAR data[SILICONNT_SMC_MAX_SIZE];
 };
 
 #endif

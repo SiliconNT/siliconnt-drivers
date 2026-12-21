@@ -9,9 +9,7 @@
 
 #include "mtp.h"
 
-#include <initguid.h> /* defines the GUID in smc_ioctl.h */
-
-#include "../smc/smc_ioctl.h"
+#include "../smc/client.h"
 
 #define MTFW_PATH    L"\\SystemRoot\\System32\\drivers\\siliconnt-mtfw.bin"
 #define MTPOWER_PATH L"\\SystemRoot\\System32\\drivers\\siliconnt-mtpower.bin"
@@ -75,49 +73,6 @@ static NTSTATUS read_file(PCWSTR path, uint8_t **out, ULONG *len)
     return status;
 }
 
-/* Opens the SMC driver's device interface (../smc/smc_ioctl.h). */
-static NTSTATUS smc_open(PMTP_DEVICE d, WDFIOTARGET *smc)
-{
-    WDF_IO_TARGET_OPEN_PARAMS params;
-    UNICODE_STRING name;
-    PWSTR list = NULL;
-    NTSTATUS status;
-
-    *smc = NULL;
-    status = IoGetDeviceInterfaces(&GUID_DEVINTERFACE_SILICONNT_SMC, NULL, 0, &list);
-    if (NT_SUCCESS(status) && !list[0])
-        status = STATUS_NOT_FOUND;
-    if (NT_SUCCESS(status))
-        status = WdfIoTargetCreate(d->device, WDF_NO_OBJECT_ATTRIBUTES, smc);
-    if (NT_SUCCESS(status)) {
-        RtlInitUnicodeString(&name, list);
-        WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&params, &name, GENERIC_READ | GENERIC_WRITE);
-        status = WdfIoTargetOpen(*smc, &params);
-    }
-    if (list)
-        ExFreePool(list);
-    if (!NT_SUCCESS(status) && *smc) {
-        WdfObjectDelete(*smc);
-        *smc = NULL;
-    }
-    return status;
-}
-
-static NTSTATUS smc_write(WDFIOTARGET smc, ULONG key, ULONG value)
-{
-    struct siliconnt_smc_write_key in;
-    WDF_MEMORY_DESCRIPTOR desc;
-    WDF_REQUEST_SEND_OPTIONS options;
-
-    in.key = key;
-    in.value = value;
-    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&desc, &in, sizeof(in));
-    WDF_REQUEST_SEND_OPTIONS_INIT(&options, WDF_REQUEST_SEND_OPTION_TIMEOUT);
-    WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&options, WDF_REL_TIMEOUT_IN_SEC(2));
-    return WdfIoTargetSendInternalIoctlSynchronously(smc, NULL, IOCTL_SILICONNT_SMC_WRITE_KEY,
-                                                    &desc, NULL, &options, NULL);
-}
-
 /*
  * The reset pin for power off or on: each step of the power sequence writes its level and
  * waits. A step whose function the device tree does not give is skipped, as the design
@@ -137,7 +92,7 @@ static bool reset_pin(PMTP_DEVICE d, WDFIOTARGET smc, const struct mtp_power *pw
             continue;
         }
         value = mtp_power_level(f[3], on ? s->on_high : s->off_high);
-        status = smc_write(smc, f[2], value);
+        status = smc_client_write(smc, f[2], &value, sizeof(value));
         mtp_log("trackpad: %s %s: SMC key %08x = %08x (0x%08x)", s->function, on ? "on" : "off",
                 f[2], value, status);
         if (!NT_SUCCESS(status))
@@ -296,7 +251,7 @@ bool mtp_trackpad_start(PMTP_DEVICE d)
         mtp_log("trackpad: siliconnt-mtfw.bin or siliconnt-mtpower.bin not understood");
         goto out;
     }
-    status = smc_open(d, &smc);
+    status = smc_client_open(d->device, &smc);
     if (!NT_SUCCESS(status)) {
         mtp_log("trackpad: no SMC driver (0x%08x)", status);
         goto out;

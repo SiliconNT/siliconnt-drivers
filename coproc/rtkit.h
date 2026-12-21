@@ -112,9 +112,10 @@ struct coproc_rtkit {
     uint32_t endpoints; /* system endpoints (0..31) in the endpoint map */
     struct coproc_rtkit_buffer buf[RTKIT_BUF_COUNT];
     uint32_t syslog_count, syslog_size;
-    /* Counted from the first start on, never reset; all should stay 0. */
-    uint32_t ignored; /* messages of a kind this layer does not know: logged and not
-                         answered, as m1n1 does */
+    /* Counted from the first start on, never reset; all should stay 0, but for ignored
+       when the coprocessor was left running with its notifications on. */
+    uint32_t ignored; /* messages of a kind this layer does not know, and those of other
+                         endpoints during the handshake: logged and not answered */
     uint32_t refused; /* messages that needed an answer this layer could not give (a
                          buffer asked for while running, a second buffer): RTKIT_FAILED */
 };

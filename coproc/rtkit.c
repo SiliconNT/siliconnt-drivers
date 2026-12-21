@@ -324,12 +324,6 @@ static void rtkit_crashed(struct coproc_rtkit *rtk)
 
 static void rtkit_handle_hello(struct coproc_rtkit *rtk, const struct asc_message *msg)
 {
-    if (msg->msg1 != RTKIT_EP_MGMT) {
-        rtkit_log(rtk, "expected HELLO but got message for EP 0x%x", msg->msg1);
-        rtk->phase = RTKIT_FAILED;
-        return;
-    }
-
     uint32_t msgtype = (uint32_t)FIELD_GET(MGMT_TYPE, msg->msg0);
     if (msgtype != MGMT_MSG_HELLO) {
         rtkit_log(rtk, "expected HELLO but got message with type 0x%02x", msgtype);
@@ -373,14 +367,6 @@ bool coproc_rtkit_start_ep(struct coproc_rtkit *rtk, uint8_t ep)
 
 static void rtkit_handle_epmap(struct coproc_rtkit *rtk, const struct asc_message *msg)
 {
-    if (msg->msg1 != RTKIT_EP_MGMT) {
-        rtkit_log(rtk, "expected management message while waiting for endpoint map but got "
-                       "message for endpoint 0x%x",
-                  msg->msg1);
-        rtk->phase = RTKIT_FAILED;
-        return;
-    }
-
     uint32_t msgtype = (uint32_t)FIELD_GET(MGMT_TYPE, msg->msg0);
     if (msgtype != MGMT_MSG_EPMAP) {
         rtkit_log(rtk, "expected endpoint map message but got 0x%x instead", msgtype);
@@ -587,10 +573,17 @@ void coproc_rtkit_service(struct coproc_rtkit *rtk, bool can_buffer)
                           (unsigned long long)msg.msg0, msg.msg1);
                 continue;
             case RTKIT_WAIT_HELLO:
-                rtkit_handle_hello(rtk, &msg);
-                continue;
             case RTKIT_WAIT_EPMAP:
-                rtkit_handle_epmap(rtk, &msg);
+                /* a coprocessor that was left running can still send its notifications */
+                if (msg.msg1 != RTKIT_EP_MGMT) {
+                    rtk->ignored++;
+                    rtkit_log(rtk, "message during the handshake: %llx ep 0x%x",
+                              (unsigned long long)msg.msg0, msg.msg1);
+                } else if (rtk->phase == RTKIT_WAIT_HELLO) {
+                    rtkit_handle_hello(rtk, &msg);
+                } else {
+                    rtkit_handle_epmap(rtk, &msg);
+                }
                 continue;
             default:
                 break;

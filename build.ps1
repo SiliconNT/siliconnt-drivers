@@ -21,6 +21,7 @@
       out\ans\ans.sys, out\ans\ans.inf    the unsigned disk driver package
       out\smc\smc.sys, out\smc\smc.inf    the unsigned SMC driver package
       out\mtp\mtp.sys, out\mtp\mtp.inf    the unsigned keyboard and trackpad driver package
+      out\battery\battery.sys, out\battery\battery.inf  the unsigned battery driver package
       out\build\                          intermediate files, .pdb and msbuild logs
 
 .PARAMETER IsoPath
@@ -38,7 +39,7 @@ Set-StrictMode -Version Latest
 $repo  = $PSScriptRoot
 $out   = Join-Path $repo 'out'
 $build = Join-Path $out 'build'
-$drivers = @('ans', 'smc', 'mtp')
+$drivers = @('ans', 'smc', 'mtp', 'battery')
 
 if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
 New-Item -ItemType Directory -Path $build | Out-Null

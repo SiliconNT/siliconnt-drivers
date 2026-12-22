@@ -13,6 +13,7 @@
                  tables, and its translation to HID (mtp\dsd.c, proto.c, fwfile.c, dart.c,
                  hid\*.c)
       smc\test   the SMC driver's messages and values (smc\proto.c)
+      battery\test  what the battery keys' values mean, and what Windows is told (battery\keys.c)
     The first two also build in the _DSD reader the drivers share (coproc\acpi_dsd.c).
     Nothing else is installed or used.
 
@@ -21,6 +22,7 @@
                                    tests whose name contains <name>)
       out\test\mtp_host_test.exe   the MTP driver's host test
       out\test\smc_host_test.exe   the SMC driver's host test
+      out\test\battery_host_test.exe  the battery driver's host test
 
 .PARAMETER IsoPath
     The EWDK ISO. Default: EWDK_ge_release_svc_prod1_26100_250904-1728.iso in Downloads.
@@ -46,11 +48,15 @@ $mexe = Join-Path $out 'mtp_host_test.exe'
 $smc  = Join-Path $repo 'smc'
 $sobj = Join-Path $out 'smc-obj'
 $sexe = Join-Path $out 'smc_host_test.exe'
+$battery = Join-Path $repo 'battery'
+$bobj = Join-Path $out 'battery-obj'
+$bexe = Join-Path $out 'battery_host_test.exe'
 
 if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
 New-Item -ItemType Directory -Path $hobj | Out-Null
 New-Item -ItemType Directory -Path $mobj | Out-Null
 New-Item -ItemType Directory -Path $sobj | Out-Null
+New-Item -ItemType Directory -Path $bobj | Out-Null
 
 Use-Ewdk $IsoPath {
     param($root)
@@ -74,6 +80,9 @@ cl /nologo /std:c11 /W4 /WX /O1 /Zi /fsanitize=address /Fo"$mobj\\" /Fd"$mobj\\"
 echo === host test of the SMC driver's messages and values (x64, AddressSanitizer)
 cl /nologo /std:c11 /W4 /WX /O1 /Zi /fsanitize=address /Fo"$sobj\\" /Fd"$sobj\\" /Fe"$sexe" "$smc\proto.c" "$smc\test\host_test.c" >"$sobj\cl.log" || (type "$sobj\cl.log" & exit /b 1)
 "$sexe" || exit /b 1
+echo === host test of the battery driver's keys, status and information (x64, AddressSanitizer)
+cl /nologo /std:c11 /W4 /WX /O1 /Zi /fsanitize=address /Fo"$bobj\\" /Fd"$bobj\\" /Fe"$bexe" "$battery\keys.c" "$battery\test\host_test.c" >"$bobj\cl.log" || (type "$bobj\cl.log" & exit /b 1)
+"$bexe" || exit /b 1
 "@ | Set-Content -LiteralPath $cmdFile -Encoding Ascii
     Invoke-Checked 'cmd.exe' @('/d', '/c', $cmdFile)
 }

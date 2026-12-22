@@ -8,17 +8,25 @@
  * device interface on this device, and gets every device control and system control request
  * before KMDF does. It asks its questions through the callbacks in query.c, at
  * PASSIVE_LEVEL.
+ *
+ * In D0, an event of the SMC about the battery or the power makes Windows ask for the status
+ * again and the charger be judged again; so does a timer, because the SMC does not send an
+ * event for every change of the charge.
  */
 
 #include "battery.h"
 
-#include "../smc/client.h"
+#define REFRESH_MS 60000u
 
 DRIVER_INITIALIZE DriverEntry;
 static EVT_WDF_DRIVER_UNLOAD bat_unload;
 static EVT_WDF_DRIVER_DEVICE_ADD bat_device_add;
 static EVT_WDF_DEVICE_SELF_MANAGED_IO_INIT bat_io_init;
+static EVT_WDF_DEVICE_SELF_MANAGED_IO_SUSPEND bat_io_suspend;
+static EVT_WDF_DEVICE_SELF_MANAGED_IO_RESTART bat_io_restart;
 static EVT_WDF_DEVICE_SELF_MANAGED_IO_CLEANUP bat_io_cleanup;
+static EVT_WDF_TIMER bat_timer;
+static EVT_WDF_WORKITEM bat_charger_work;
 static EVT_WDFDEVICE_WDM_IRP_PREPROCESS bat_device_control;
 static EVT_WDFDEVICE_WDM_IRP_PREPROCESS bat_system_control;
 static BCLASS_QUERY_TAG_CALLBACK bat_query_tag;
@@ -36,8 +44,7 @@ static UNICODE_STRING g_registry_path; /* WMI wants it */
 _Use_decl_annotations_
 static NTSTATUS bat_query_tag(PVOID context, PULONG tag)
 {
-    UNREFERENCED_PARAMETER(context);
-    *tag = BAT_TAG;
+    *tag = ((PBAT_DEVICE)context)->tag;
     return STATUS_SUCCESS;
 }
 
@@ -141,6 +148,42 @@ static NTSTATUS bat_system_control(WDFDEVICE device, PIRP irp)
 }
 
 /* --------------------------------------------------------------------------------- */
+/* Changes: only between watch() and bat_io_suspend(), while class_handle stays          */
+
+/* Up to DISPATCH_LEVEL. */
+static void refresh(PBAT_DEVICE d)
+{
+    BatteryClassStatusNotify(d->class_handle);
+    WdfWorkItemEnqueue(d->charger_work);
+}
+
+/* The SMC driver calls it at DISPATCH_LEVEL, under a spin lock. */
+static void bat_smc_event(PVOID context, ULONG number)
+{
+    if (!bat_event(number))
+        return;
+    bat_log_add(BAT_LC_EVENTS, 1);
+    refresh(context);
+}
+
+static VOID bat_timer(WDFTIMER timer)
+{
+    refresh(bat_get(WdfTimerGetParentObject(timer)));
+}
+
+static VOID bat_charger_work(WDFWORKITEM work)
+{
+    bat_check_charger(bat_get(WdfWorkItemGetParentObject(work)));
+}
+
+static void watch(PBAT_DEVICE d)
+{
+    d->events.add_listener(d->events.header.Context, &d->listener);
+    WdfTimerStart(d->timer, WDF_REL_TIMEOUT_IN_MS(REFRESH_MS));
+    refresh(d); /* the SMC does not tell what happened before */
+}
+
+/* --------------------------------------------------------------------------------- */
 /* The device                                                                         */
 
 /* The battery comes to Windows once the device is in D0 for the first time. */
@@ -168,6 +211,14 @@ static NTSTATUS bat_io_init(WDFDEVICE device)
         bat_log_keep();
         return status;
     }
+    status = WdfIoTargetQueryForInterface(d->smc, &GUID_SILICONNT_SMC_EVENTS,
+                                          (PINTERFACE)&d->events, sizeof(d->events),
+                                          SILICONNT_SMC_EVENTS_VERSION, NULL);
+    if (!NT_SUCCESS(status)) {
+        bat_log("the SMC's events: %08x", status);
+        bat_log_keep();
+        return status;
+    }
     WdfWaitLockAcquire(d->class_lock, NULL);
     status = BatteryClassInitializeDevice((PBATTERY_MINIPORT_INFO)&info, &d->class_handle);
     WdfWaitLockRelease(d->class_lock);
@@ -181,6 +232,24 @@ static NTSTATUS bat_io_init(WDFDEVICE device)
     status = IoWMIRegistrationControl(info.Fdo, WMIREG_ACTION_REGISTER);
     if (!NT_SUCCESS(status))
         bat_log("registering with WMI: %08x", status);
+    watch(d);
+    return STATUS_SUCCESS;
+}
+
+/* The device leaves D0, or goes away; the SMC is still up. */
+static NTSTATUS bat_io_suspend(WDFDEVICE device)
+{
+    PBAT_DEVICE d = bat_get(device);
+
+    d->events.remove_listener(d->events.header.Context, &d->listener);
+    WdfTimerStop(d->timer, TRUE);
+    WdfWorkItemFlush(d->charger_work);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS bat_io_restart(WDFDEVICE device)
+{
+    watch(bat_get(device));
     return STATUS_SUCCESS;
 }
 
@@ -200,6 +269,8 @@ static VOID bat_io_cleanup(WDFDEVICE device)
 static NTSTATUS bat_device_add(WDFDRIVER driver, PWDFDEVICE_INIT init)
 {
     WDF_PNPPOWER_EVENT_CALLBACKS pnp;
+    WDF_TIMER_CONFIG timer;
+    WDF_WORKITEM_CONFIG work;
     WDF_OBJECT_ATTRIBUTES attributes;
     WDFDEVICE device;
     PBAT_DEVICE d;
@@ -208,6 +279,8 @@ static NTSTATUS bat_device_add(WDFDRIVER driver, PWDFDEVICE_INIT init)
     UNREFERENCED_PARAMETER(driver);
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
     pnp.EvtDeviceSelfManagedIoInit = bat_io_init;
+    pnp.EvtDeviceSelfManagedIoSuspend = bat_io_suspend;
+    pnp.EvtDeviceSelfManagedIoRestart = bat_io_restart;
     pnp.EvtDeviceSelfManagedIoCleanup = bat_io_cleanup;
     WdfDeviceInitSetPnpPowerEventCallbacks(init, &pnp);
 
@@ -224,12 +297,30 @@ static NTSTATUS bat_device_add(WDFDRIVER driver, PWDFDEVICE_INIT init)
     if (!NT_SUCCESS(status))
         return status;
     d = bat_get(device);
-    d->power_state = -1; /* none yet: the first one is logged */
+    d->tag = 1;
+    d->power_state = d->charging_state = -1; /* none yet: the first one is logged */
+    d->listener.event = bat_smc_event;
+    d->listener.context = d;
     d->wmi.QueryWmiRegInfo = bat_wmi_reginfo;
     d->wmi.QueryWmiDataBlock = bat_wmi_query;
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = device;
-    return WdfWaitLockCreate(&attributes, &d->class_lock);
+    status = WdfWaitLockCreate(&attributes, &d->class_lock);
+    if (NT_SUCCESS(status))
+        status = WdfWaitLockCreate(&attributes, &d->capacity_lock);
+    if (NT_SUCCESS(status))
+        status = WdfWaitLockCreate(&attributes, &d->charger_lock);
+    if (NT_SUCCESS(status)) {
+        WDF_TIMER_CONFIG_INIT_PERIODIC(&timer, bat_timer, REFRESH_MS);
+        timer.AutomaticSerialization = FALSE;
+        status = WdfTimerCreate(&timer, &attributes, &d->timer);
+    }
+    if (NT_SUCCESS(status)) {
+        WDF_WORKITEM_CONFIG_INIT(&work, bat_charger_work);
+        work.AutomaticSerialization = FALSE;
+        status = WdfWorkItemCreate(&work, &attributes, &d->charger_work);
+    }
+    return status;
 }
 
 static void bat_unload(WDFDRIVER driver)

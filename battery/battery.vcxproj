@@ -46,6 +46,7 @@
     </Inf>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="charger.c" />
     <ClCompile Include="driver.c" />
     <ClCompile Include="keys.c" />
     <ClCompile Include="query.c" />

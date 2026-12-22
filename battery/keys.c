@@ -55,6 +55,29 @@ ULONG bat_energy(LONGLONG mah, LONGLONG cells)
     return (ULONG)(mah * cells * 38 / 10);
 }
 
+BOOLEAN bat_capacity_changed(ULONG given, ULONG now)
+{
+    ULONGLONG difference = now > given ? now - given : given - now;
+
+    return now != BATTERY_UNKNOWN_CAPACITY && difference * 100 >= given;
+}
+
+BOOLEAN bat_event(ULONG number)
+{
+    if (number >> 24 != 0x71) /* power */
+        return FALSE;
+    switch (number >> 16 & 0xff) {
+    case 1:   /* external power */
+    case 2:   /* the battery's state */
+    case 3:   /* the charger's state */
+    case 6:   /* the adapter's information */
+    case 0xb: /* an accessory's information */
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
 void bat_status(ULONG full, const struct bat_readings *r, BATTERY_STATUS *status)
 {
     /* rounded up: Windows divides by the full capacity again, and has to get percent back */

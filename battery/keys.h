@@ -32,6 +32,15 @@ LONGLONG key_number(const struct siliconnt_smc_value *value, LONG scale);
 /* mWh of a charge in mAh: 3.8 V a cell. BATTERY_UNKNOWN_CAPACITY when either is unknown. */
 ULONG bat_energy(LONGLONG mah, LONGLONG cells);
 
+/*
+ * Whether Windows has to be given the full capacity now in place of the one it has, both in
+ * mWh: from 1% of difference on. Not when the present one is unknown.
+ */
+BOOLEAN bat_capacity_changed(ULONG given, ULONG now);
+
+/* Whether an event of the SMC says that the battery, the power or the adapter changed. */
+BOOLEAN bat_event(ULONG number);
+
 /* What the status is worked out from; a number that is not known is KEY_UNKNOWN. */
 struct bat_readings {
     LONGLONG percent;  /* BUIC: as macOS shows it */

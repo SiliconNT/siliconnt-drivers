@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Host test of the battery keys' values and of what Windows is told (keys.c). Built and run
- * by ../../test.ps1. The values are the M4's (SiliconNT findings/0251), and the older types
- * of findings/0310.
+ * Host test of the battery keys' values, of what Windows is told (keys.c) and of when a
+ * charger is too weak (charger.c). Built and run by ../../test.ps1. The values are the M4's
+ * (SiliconNT findings/0251), and the older types of findings/0310.
  */
 
-#include "../keys.h"
+#include "../charger.h"
 
 #include <stdio.h>
 #include <wchar.h>
@@ -79,11 +79,52 @@ static void test_strings(void)
     CHECK(!bat_date(&none, &d));
 }
 
+static void test_changes(void)
+{
+    CHECK(!bat_capacity_changed(60000, 60000) && !bat_capacity_changed(60000, 60599));
+    CHECK(bat_capacity_changed(60000, 60600) && bat_capacity_changed(60000, 59400));
+    CHECK(!bat_capacity_changed(60000, BATTERY_UNKNOWN_CAPACITY));
+    CHECK(bat_event(0x71010000) && bat_event(0x710b0001));
+    CHECK(!bat_event(0x71040000) && !bat_event(0x70010000));
+}
+
+static void test_charger(void)
+{
+    struct charger c = {0};
+    struct charger_readings r = {1, 3, 1, 5000, FALSE};
+
+    /* by its tier, 60 s after it is plugged in, and until it is pulled out */
+    CHECK(charger_update(&c, &r, 1000) == CHARGER_ENOUGH);
+    CHECK(charger_update(&c, &r, 1059) == CHARGER_ENOUGH);
+    CHECK(charger_update(&c, &r, 1060) == CHARGER_WEAK);
+    r.tier = 2;
+    CHECK(charger_update(&c, &r, 1100) == CHARGER_WEAK);
+    r.at_limit = TRUE;
+    CHECK(charger_update(&c, &r, 1101) == CHARGER_ENOUGH);
+    r.at_limit = FALSE;
+    r.external = 0;
+    CHECK(charger_update(&c, &r, 1102) == CHARGER_NONE);
+
+    /* without a tier: by 60 s in a row of the battery giving power */
+    r = (struct charger_readings){1, 3, KEY_UNKNOWN, -500, FALSE};
+    CHECK(charger_update(&c, &r, 2000) == CHARGER_ENOUGH);
+    r.power = 500;
+    CHECK(charger_update(&c, &r, 2030) == CHARGER_ENOUGH);
+    r.power = -500;
+    CHECK(charger_update(&c, &r, 2040) == CHARGER_ENOUGH);
+    CHECK(charger_update(&c, &r, 2099) == CHARGER_ENOUGH);
+    CHECK(charger_update(&c, &r, 2100) == CHARGER_WEAK);
+    r.port = 2; /* another charger */
+    CHECK(charger_update(&c, &r, 2101) == CHARGER_ENOUGH);
+}
+
 int main(void)
 {
     test_numbers();
     test_status();
     test_strings();
+    test_changes();
+    test_charger();
     printf("battery host test: %s\n", g_failures ? "FAILED" : "passed");
     return g_failures ? 1 : 0;
 }

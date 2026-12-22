@@ -2,8 +2,9 @@
 /*
  * The battery driver's log: ../coproc/memlog.h with the name "bat" (marker
  * "SiliconNTbatLog1"), BAT_LOG_TEXT_PAGES text pages and the counters of enum
- * bat_log_counter. A line is written when the battery's power state changes and when
- * something fails. The driver keeps the log when a start of the device failed.
+ * bat_log_counter. A line is written when the battery's power state, its full capacity or its
+ * charger changes and when something fails. The driver keeps the log when a start of the
+ * device failed.
  */
 #ifndef BAT_LOG_H
 #define BAT_LOG_H
@@ -19,6 +20,10 @@ enum bat_log_counter {
     BAT_LC_INFO_QUERIES,    /* times Windows asked for a piece of information */
     BAT_LC_KEYS_MISSING,    /* reads of keys the SMC does not have */
     BAT_LC_READS_FAILED,    /* reads of keys that failed any other way */
+    BAT_LC_EVENTS,          /* events of the SMC that made Windows ask again */
+    BAT_LC_TAG,             /* the battery's tag (latest) */
+    BAT_LC_CHARGER_CHECKS,  /* times the charger was judged and Windows was told */
+    BAT_LC_CHARGING_STATE,  /* enum charger_state as last given to Windows (latest) */
     BAT_LC_LINES,           /* lines written */
     BAT_LOG_COUNTERS
 };

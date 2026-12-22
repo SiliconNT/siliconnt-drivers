@@ -9,10 +9,9 @@
 #include <wmistr.h>
 #include <wmilib.h>
 
+#include "../smc/client.h"
+#include "charger.h"
 #include "log.h"
-
-/* The battery cannot be taken out while the machine runs: it has one tag for good. */
-#define BAT_TAG 1u
 
 typedef struct _BAT_DEVICE {
     WDFIOTARGET smc;
@@ -23,10 +22,25 @@ typedef struct _BAT_DEVICE {
     WDFWAITLOCK class_lock;
     WMILIB_CONTEXT wmi;
 
-    /* mWh; 0 until read. Read once: Windows's kernel reads it only when the battery appears,
-     * and works out the percentage from that for as long as the battery is there */
+    /* The full capacity in mWh, 0 until read, and the tag it goes with. Windows's kernel
+     * reads it once for each tag and works out the percentage from that, so another capacity
+     * takes another tag. The lock keeps the two together */
+    WDFWAITLOCK capacity_lock;
     ULONG full_capacity;
-    LONG power_state; /* as last given to Windows, for the log */
+    ULONG tag;
+
+    /* while the device is in D0: the SMC's events, and the timer for what it sends none for */
+    struct siliconnt_smc_events events;
+    struct siliconnt_smc_listener listener;
+    WDFTIMER timer;
+
+    /* judges the charger; two runs of the work item can overlap, the lock keeps them apart */
+    WDFWORKITEM charger_work;
+    WDFWAITLOCK charger_lock;
+    struct charger charger;
+
+    /* as last written to the log */
+    LONG power_state, charging_state, charger_port, charger_tier;
 } BAT_DEVICE, *PBAT_DEVICE;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(BAT_DEVICE, bat_get)
@@ -34,5 +48,8 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(BAT_DEVICE, bat_get)
 /* battc.sys's questions, answered from the SMC's keys (query.c). */
 BCLASS_QUERY_INFORMATION_CALLBACK bat_query_information;
 BCLASS_QUERY_STATUS_CALLBACK bat_query_status;
+
+/* Reads the charger's keys and tells Windows whether it gives enough power (query.c). */
+void bat_check_charger(PBAT_DEVICE d);
 
 #endif

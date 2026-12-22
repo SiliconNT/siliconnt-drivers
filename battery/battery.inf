@@ -1,0 +1,71 @@
+;
+; battery.inf - internal battery of Apple silicon Macs
+;
+; Device: SILICONNT\SMC_BATTERY, the child device the SMC driver reports when there is a
+; battery.
+; KMDF function driver, a miniport of Windows's battery class driver: battc.sys comes with
+; Windows, and Windows's own battery.inf (%windir%\INF) puts it in place.
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Battery
+ClassGuid   = {72631E54-78A4-11D0-BCF7-00AA00B7B32A}
+Provider    = %SiliconNT%
+CatalogFile = battery.cat
+DriverVer   = 12/21/2026,0.1.0.0
+PnpLockdown = 1
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+battery.sys = 1,,
+
+[DestinationDirs]
+Bat_CopyFiles = 13 ; driver store, as ans.inf
+
+[Manufacturer]
+%SiliconNT% = SiliconNT,NTarm64.10.0...16299
+
+[SiliconNT.NTarm64.10.0...16299]
+%Bat.DeviceDesc% = Bat_Install, SILICONNT\SMC_BATTERY
+
+[Bat_Install.NT]
+CopyFiles = Bat_CopyFiles
+Include   = battery.inf
+Needs     = Battery_Inst
+
+[Bat_CopyFiles]
+battery.sys
+
+[Bat_Install.NT.HW]
+AddReg = Bat_Security_AddReg
+
+; KMDF lets only the system and administrators open a device; every user's programs ask a
+; battery for its state (the taskbar does). As Microsoft's simbatt sample: authenticated
+; users and app containers.
+[Bat_Security_AddReg]
+HKR,,Security,,"D:P(A;;GA;;;AU)(A;;GA;;;S-1-15-2-1)"
+
+[Bat_Install.NT.Services]
+AddService = battery, 0x00000002, Bat_Service ; SPSVCINST_ASSOCSERVICE
+
+[Bat_Service]
+DisplayName   = %Bat.ServiceDesc%
+ServiceType   = 1               ; SERVICE_KERNEL_DRIVER
+StartType     = 3               ; SERVICE_DEMAND_START
+ErrorControl  = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\battery.sys
+
+[Bat_Install.NT.Wdf]
+KmdfService = battery, Bat_Wdf
+
+[Bat_Wdf]
+KmdfLibraryVersion = $KMDFVERSION$
+
+[Strings]
+SiliconNT       = "SiliconNT"
+DiskName        = "SiliconNT battery driver disk"
+Bat.DeviceDesc  = "Apple Internal Battery (SiliconNT)"
+Bat.ServiceDesc = "SiliconNT Apple internal battery"

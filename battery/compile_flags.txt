@@ -1,0 +1,17 @@
+--target=aarch64-pc-windows-msvc
+-fms-extensions
+-fms-compatibility
+-D_ARM64_
+-D_ARM64
+-DARM64
+-D_WIN64
+-D_KERNEL_MODE
+-DNTDDI_VERSION=0x0A000010
+-isystem
+C:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/km
+-isystem
+C:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/shared
+-isystem
+C:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/km/crt
+-isystem
+C:/Program Files (x86)/Windows Kits/10/Include/wdf/kmdf/1.33

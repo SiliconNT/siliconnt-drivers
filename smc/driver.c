@@ -17,7 +17,13 @@
  *
  * Keys: one command at a time, and the SMC has 500 ms to answer each. Reading a key asks for
  * its information first, because the SMC refuses a read of any other size than the key's.
- * Notifications are taken and dropped.
+ *
+ * Events: once the SMC is up, writing 1 to NTAP has it send notifications, each an event
+ * number. The DPC gives the numbers to the drivers that asked for them. NTAP is written 0
+ * before RTKit quiesces the SMC, so that none comes to the next user of the mailbox.
+ *
+ * The battery: a child device, SILICONNT\SMC_BATTERY, for as long as the SMC says there is
+ * one; looked at whenever the SMC has come up.
  */
 
 #include "smc.h"
@@ -40,6 +46,10 @@
 /* "_DSD", as ACPI wants a method name in a ULONG. */
 #define ACPI_METHOD_DSD ((ULONG)('_' | ('D' << 8) | ('S' << 16) | ('D' << 24)))
 
+#define SMC_KEY_NTAP 0x4e544150u /* 1: the SMC sends notifications; 0: it does not */
+#define SMC_KEY_BPCC 0x42504343u /* high byte: how many battery packs there are */
+#define SMC_KEY_B0AV 0x42304156u /* the battery's voltage */
+
 DRIVER_INITIALIZE DriverEntry;
 static EVT_WDF_DRIVER_UNLOAD smc_unload;
 static EVT_WDF_DRIVER_DEVICE_ADD smc_device_add;
@@ -51,6 +61,10 @@ static EVT_WDF_DEVICE_D0_EXIT_PRE_INTERRUPTS_DISABLED smc_d0_exit;
 static EVT_WDF_INTERRUPT_ISR smc_isr;
 static EVT_WDF_INTERRUPT_DPC smc_dpc;
 static EVT_WDF_IO_QUEUE_IO_INTERNAL_DEVICE_CONTROL smc_internal_ioctl;
+static EVT_WDF_CHILD_LIST_CREATE_DEVICE smc_create_battery;
+
+static NTSTATUS smc_write_key(PSMC_DEVICE d, ULONG key, UCHAR *data, ULONG size);
+static void report_battery(WDFDEVICE device);
 
 /* Every change of state goes through here, so the log's counter follows. */
 static void smc_set_state(PSMC_DEVICE d, enum smc_state s)
@@ -106,8 +120,12 @@ static void smc_recv(void *ctx, uint8_t ep, uint64_t msg)
         }
         return;
     }
-    if (smc_msg_type(msg) == SMC_MSG_NOTIFICATION)
+    if (smc_msg_type(msg) == SMC_MSG_NOTIFICATION) {
+        /* in the other states it is not the DPC that handles the messages */
+        if (d->state == SMC_READY)
+            d->events[d->event_count++] = smc_msg_value(msg);
         return;
+    }
     if (!d->reply_due || smc_msg_id(msg) != d->id) {
         smc_log("answer nobody waits for: %016llx", (unsigned long long)msg);
         return;
@@ -122,15 +140,14 @@ static const struct coproc_rtkit_ops smc_rtkit_ops = {smc_buffer, smc_unbuffer, 
 /* Waiting for the SMC; PASSIVE_LEVEL, under the lock                                  */
 
 /*
- * Waits until done() is true, the conversation fails or SMC_TIMEOUT_US runs out. The DPC
- * handles the messages; this handles them too, so none waits for the next interrupt.
+ * Waits until done() is true, the conversation fails or SMC_TIMEOUT_US runs out. Only the
+ * DPC handles the messages, so the state must be SMC_INITIALIZING or SMC_READY.
  */
 static bool smc_wait(PSMC_DEVICE d, bool (*done)(PSMC_DEVICE d))
 {
     uint32_t left = SMC_TIMEOUT_US;
 
     for (;;) {
-        coproc_rtkit_service(&d->rtk, true);
         if (done(d))
             return true;
         if (d->rtk.phase != RTKIT_RUNNING || left == 0)
@@ -164,6 +181,7 @@ static NTSTATUS smc_d0_empty_mailbox(WDFDEVICE device, WDF_POWER_DEVICE_STATE pr
 static NTSTATUS smc_d0_entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
 {
     PSMC_DEVICE d = smc_get(device);
+    UCHAR on = 1;
     bool ready;
     int r;
 
@@ -188,18 +206,25 @@ static NTSTATUS smc_d0_entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
     }
     ready = d->state == SMC_READY;
     smc_unlock(d);
-    if (ready)
-        smc_log("start: shared area at %016llx", (unsigned long long)d->shmem);
-    else
+    if (!ready) {
         smc_log_keep();
-    return ready ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
+        return STATUS_DEVICE_NOT_READY;
+    }
+    smc_log("start: shared area at %016llx", (unsigned long long)d->shmem);
+    /* keys are read and written without notifications too; a failure is in the log */
+    smc_write_key(d, SMC_KEY_NTAP, &on, sizeof(on));
+    report_battery(device);
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS smc_d0_exit(WDFDEVICE device, WDF_POWER_DEVICE_STATE target)
 {
     PSMC_DEVICE d = smc_get(device);
+    UCHAR off = 0;
     int r = COPROC_OK;
 
+    if (d->state == SMC_READY)
+        smc_write_key(d, SMC_KEY_NTAP, &off, sizeof(off));
     smc_lock(d);
     if (d->rtk.booted) {
         smc_set_state(d, SMC_STOPPING);
@@ -214,7 +239,7 @@ static NTSTATUS smc_d0_exit(WDFDEVICE device, WDF_POWER_DEVICE_STATE target)
 }
 
 /* --------------------------------------------------------------------------------- */
-/* Interrupt                                                                           */
+/* Interrupt and events                                                                */
 
 /* Moves the mailbox's messages into the ring; the DPC handles them. */
 static BOOLEAN smc_isr(WDFINTERRUPT irq, ULONG message)
@@ -234,6 +259,8 @@ static void smc_dpc(WDFINTERRUPT irq, WDFOBJECT device)
     PSMC_DEVICE d = smc_get(device);
 
     UNREFERENCED_PARAMETER(irq);
+    KeAcquireSpinLockAtDpcLevel(&d->event_lock);
+    d->event_count = 0;
     smc_lock(d);
     if (d->state == SMC_INITIALIZING || d->state == SMC_READY)
         coproc_rtkit_service(&d->rtk, true);
@@ -242,6 +269,37 @@ static void smc_dpc(WDFINTERRUPT irq, WDFOBJECT device)
     smc_log_set(SMC_LC_MBOX_LOST, (long)d->rtk.asc.lost_all);
     smc_unlock(d);
     KeSetEvent(&d->env.wake, IO_NO_INCREMENT, FALSE);
+    for (ULONG i = 0; i < d->event_count; i++) {
+        smc_log("event %08x", d->events[i]);
+        for (PLIST_ENTRY e = d->listeners.Flink; e != &d->listeners; e = e->Flink) {
+            struct siliconnt_smc_listener *l =
+                CONTAINING_RECORD(e, struct siliconnt_smc_listener, link);
+
+            l->event(l->context, d->events[i]);
+        }
+    }
+    smc_log_add(SMC_LC_EVENTS, (long)d->event_count);
+    KeReleaseSpinLockFromDpcLevel(&d->event_lock);
+}
+
+static void add_listener(PVOID context, struct siliconnt_smc_listener *l)
+{
+    PSMC_DEVICE d = context;
+    KIRQL irql;
+
+    KeAcquireSpinLock(&d->event_lock, &irql);
+    InsertTailList(&d->listeners, &l->link);
+    KeReleaseSpinLock(&d->event_lock, irql);
+}
+
+static void remove_listener(PVOID context, struct siliconnt_smc_listener *l)
+{
+    PSMC_DEVICE d = context;
+    KIRQL irql;
+
+    KeAcquireSpinLock(&d->event_lock, &irql);
+    RemoveEntryList(&l->link);
+    KeReleaseSpinLock(&d->event_lock, irql);
 }
 
 /* --------------------------------------------------------------------------------- */
@@ -311,7 +369,9 @@ static NTSTATUS smc_command(PSMC_DEVICE d, UINT8 type, ULONG key, UCHAR *data, U
         shared_read(d, data, size);
     }
     smc_unlock(d);
-    if (!NT_SUCCESS(status) && status != STATUS_OBJECT_NAME_NOT_FOUND)
+    if (status == STATUS_OBJECT_NAME_NOT_FOUND)
+        smc_log_add(SMC_LC_KEYS_MISSING, 1);
+    else if (!NT_SUCCESS(status))
         smc_log("command 0x%02x, key %08x: 0x%08x, result 0x%02x", type, key, status, result);
     return status;
 }
@@ -338,8 +398,10 @@ static NTSTATUS smc_read_key(PSMC_DEVICE d, ULONG key, struct siliconnt_smc_valu
     if (value->info.size == 0 || value->info.size > SILICONNT_SMC_MAX_SIZE)
         return STATUS_INVALID_BUFFER_SIZE;
     status = smc_command(d, SMC_MSG_READ_KEY, key, value->data, value->info.size);
-    if (NT_SUCCESS(status))
+    if (NT_SUCCESS(status)) {
         smc_swap(value->info.flags, value->data, value->info.size);
+        smc_log_add(SMC_LC_READS, 1);
+    }
     return status;
 }
 
@@ -401,6 +463,68 @@ static void smc_internal_ioctl(WDFQUEUE queue, WDFREQUEST request, size_t out_le
             status = STATUS_INVALID_DEVICE_REQUEST;
     }
     WdfRequestCompleteWithInformation(request, status, NT_SUCCESS(status) ? answered_with : 0);
+}
+
+/* --------------------------------------------------------------------------------- */
+/* The battery's device                                                                */
+
+/*
+ * Reports the battery's device, or that there is none. BPCC has the number of battery packs;
+ * older SMC firmware does not have it, and there a battery is taken to be present when the
+ * SMC has its voltage, a key that only laptops have (SiliconNT findings/0310). When the SMC
+ * does not say, what was reported before stays.
+ */
+static void report_battery(WDFDEVICE device)
+{
+    PSMC_DEVICE d = smc_get(device);
+    WDFCHILDLIST children = WdfFdoGetDefaultChildList(device);
+    WDF_CHILD_IDENTIFICATION_DESCRIPTION_HEADER battery;
+    struct siliconnt_smc_value packs;
+    struct siliconnt_smc_key_info voltage;
+    NTSTATUS status = smc_read_key(d, SMC_KEY_BPCC, &packs);
+    bool present = NT_SUCCESS(status) && packs.data[1] != 0;
+
+    if (status == STATUS_OBJECT_NAME_NOT_FOUND) {
+        status = smc_key_info(d, SMC_KEY_B0AV, &voltage);
+        present = NT_SUCCESS(status);
+    }
+    if (!NT_SUCCESS(status) && status != STATUS_OBJECT_NAME_NOT_FOUND) {
+        smc_log("battery: the SMC does not say (0x%08x)", status);
+        return;
+    }
+    smc_log("battery: %s", present ? "present" : "none");
+
+    /* what a scan does not report is gone when the scan ends */
+    WdfChildListBeginScan(children);
+    if (present) {
+        WDF_CHILD_IDENTIFICATION_DESCRIPTION_HEADER_INIT(&battery, sizeof(battery));
+        status = WdfChildListAddOrUpdateChildDescriptionAsPresent(children, &battery, NULL);
+        if (!NT_SUCCESS(status))
+            smc_log("battery: not reported (0x%08x)", status);
+    }
+    WdfChildListEndScan(children);
+}
+
+static NTSTATUS smc_create_battery(WDFCHILDLIST children,
+                                   PWDF_CHILD_IDENTIFICATION_DESCRIPTION_HEADER battery,
+                                   PWDFDEVICE_INIT init)
+{
+    UNICODE_STRING id, instance;
+    WDFDEVICE device;
+    NTSTATUS status;
+
+    UNREFERENCED_PARAMETER(children);
+    UNREFERENCED_PARAMETER(battery);
+    RtlInitUnicodeString(&id, L"SILICONNT\\SMC_BATTERY");
+    RtlInitUnicodeString(&instance, L"0");
+    status = WdfPdoInitAssignDeviceID(init, &id);
+    if (NT_SUCCESS(status))
+        status = WdfPdoInitAddHardwareID(init, &id);
+    if (NT_SUCCESS(status))
+        status = WdfPdoInitAssignInstanceID(init, &instance);
+    if (NT_SUCCESS(status))
+        status = WdfDeviceCreate(&init, WDF_NO_OBJECT_ATTRIBUTES, &device);
+    return status;
 }
 
 /* --------------------------------------------------------------------------------- */
@@ -551,12 +675,30 @@ static NTSTATUS smc_release_hardware(WDFDEVICE device, WDFCMRESLIST translated)
 /* --------------------------------------------------------------------------------- */
 /* Driver and device                                                                   */
 
+static NTSTATUS add_event_interface(WDFDEVICE device)
+{
+    struct siliconnt_smc_events events = {0};
+    WDF_QUERY_INTERFACE_CONFIG config;
+
+    events.header.Size = sizeof(events);
+    events.header.Version = SILICONNT_SMC_EVENTS_VERSION;
+    events.header.Context = smc_get(device);
+    events.header.InterfaceReference = WdfDeviceInterfaceReferenceNoOp;
+    events.header.InterfaceDereference = WdfDeviceInterfaceDereferenceNoOp;
+    events.add_listener = add_listener;
+    events.remove_listener = remove_listener;
+    WDF_QUERY_INTERFACE_CONFIG_INIT(&config, &events.header, &GUID_SILICONNT_SMC_EVENTS, NULL);
+    return WdfDeviceAddQueryInterface(device, &config);
+}
+
 static NTSTATUS smc_device_add(WDFDRIVER driver, PWDFDEVICE_INIT init)
 {
     WDF_PNPPOWER_EVENT_CALLBACKS pnp;
+    WDF_CHILD_LIST_CONFIG children;
     WDF_OBJECT_ATTRIBUTES attributes;
     WDF_IO_QUEUE_CONFIG queue;
     WDFDEVICE device;
+    PSMC_DEVICE d;
     NTSTATUS status;
 
     UNREFERENCED_PARAMETER(driver);
@@ -568,11 +710,19 @@ static NTSTATUS smc_device_add(WDFDRIVER driver, PWDFDEVICE_INIT init)
     pnp.EvtDeviceD0ExitPreInterruptsDisabled = smc_d0_exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(init, &pnp);
 
+    /* there is one battery at most, so nothing tells one child from another */
+    WDF_CHILD_LIST_CONFIG_INIT(&children, sizeof(WDF_CHILD_IDENTIFICATION_DESCRIPTION_HEADER),
+                               smc_create_battery);
+    WdfFdoInitSetDefaultChildListConfig(init, &children, WDF_NO_OBJECT_ATTRIBUTES);
+
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, SMC_DEVICE);
     status = WdfDeviceCreate(&init, &attributes, &device);
     if (!NT_SUCCESS(status))
         return status;
-    KeInitializeEvent(&smc_get(device)->env.wake, SynchronizationEvent, FALSE);
+    d = smc_get(device);
+    KeInitializeEvent(&d->env.wake, SynchronizationEvent, FALSE);
+    KeInitializeSpinLock(&d->event_lock);
+    InitializeListHead(&d->listeners);
 
     /* a command waits for the SMC: PASSIVE_LEVEL, one at a time */
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queue, WdfIoQueueDispatchSequential);
@@ -580,6 +730,9 @@ static NTSTATUS smc_device_add(WDFDRIVER driver, PWDFDEVICE_INIT init)
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ExecutionLevel = WdfExecutionLevelPassive;
     status = WdfIoQueueCreate(device, &queue, &attributes, WDF_NO_HANDLE);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = add_event_interface(device);
     if (!NT_SUCCESS(status))
         return status;
     return WdfDeviceCreateDeviceInterface(device, &GUID_DEVINTERFACE_SILICONNT_SMC, NULL);

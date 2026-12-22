@@ -3,7 +3,7 @@
 ;
 ; Device: ACPI\SLNT0003, the SMC0 node of the SiliconNT firmware.
 ; KMDF function driver; other drivers read and write SMC keys through its
-; device interface.
+; device interface. Where there is a battery it reports SILICONNT\SMC_BATTERY.
 ; Demand-start. mtp.sys needs the SMC up before it starts; the firmware's MTP0 node says so
 ; with _DEP, and Windows starts SMC0 first.
 ;

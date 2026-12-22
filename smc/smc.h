@@ -8,6 +8,10 @@
  * EvtInterruptDisable, so the SMC is started and stopped in
  * EvtDeviceD0EntryPostInterruptsEnabled and EvtDeviceD0ExitPreInterruptsDisabled, and the
  * queue is power-managed.
+ *
+ * event_lock guards the events and their listeners. The DPC holds it from before it takes the
+ * interrupt lock until the last listener was called, so events are delivered in order, and a
+ * listener that was removed is not called any more.
  */
 #ifndef SMC_SMC_H
 #define SMC_SMC_H
@@ -20,7 +24,7 @@
 
 struct coproc_env {
     WDFINTERRUPT irq; /* the mailbox's "message received" line, "smc-2" */
-    KEVENT wake;      /* set by the DPC after every interrupt */
+    KEVENT wake;      /* set by the DPC after it handled the messages */
 };
 
 struct coproc_regs {
@@ -50,6 +54,10 @@ typedef struct _SMC_DEVICE {
     UINT8 id;                    /* the last command's id */
     BOOLEAN reply_due;           /* the last command is not answered yet */
     ULONGLONG reply;
+    KSPIN_LOCK event_lock;
+    LIST_ENTRY listeners;        /* struct siliconnt_smc_listener */
+    ULONG events[ASC_RX_RING];   /* those of one DPC, which empties the receive ring once */
+    ULONG event_count;
 } SMC_DEVICE, *PSMC_DEVICE;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(SMC_DEVICE, smc_get)

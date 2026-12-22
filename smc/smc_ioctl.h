@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * What the SMC driver offers other kernel-mode drivers: an SMC key's information, reading a
- * key and writing one. client.h has these requests as functions.
+ * key, writing one, and the SMC's events. client.h has the requests as functions.
  *
  * While the SMC is up, the driver's device interface GUID_DEVINTERFACE_SILICONNT_SMC is
  * enabled. A driver opens it as a remote I/O target and sends internal device control
@@ -24,7 +24,10 @@
  *   STATUS_IO_TIMEOUT             the SMC did not answer in time; it may have written the key
  *   STATUS_IO_DEVICE_ERROR        the SMC refused, or the message could not be sent
  *
- * Include <initguid.h> before this header in one source file to define the GUID.
+ * The events are a query interface, GUID_SILICONNT_SMC_EVENTS, struct siliconnt_smc_events:
+ * WdfIoTargetQueryForInterface() on the target opened above gives it.
+ *
+ * Include <initguid.h> before this header in one source file to define the GUIDs.
  */
 #ifndef SILICONNT_SMC_IOCTL_H
 #define SILICONNT_SMC_IOCTL_H
@@ -64,6 +67,36 @@ struct siliconnt_smc_write {
     ULONG key;
     ULONG size;
     UCHAR data[SILICONNT_SMC_MAX_SIZE];
+};
+
+/* {a7521e8c-b97e-47b5-bcab-d2499daa7e66} */
+DEFINE_GUID(GUID_SILICONNT_SMC_EVENTS, 0xa7521e8c, 0xb97e, 0x47b5, 0xbc, 0xab, 0xd2, 0x49, 0x9d,
+            0xaa, 0x7e, 0x66);
+
+#define SILICONNT_SMC_EVENTS_VERSION 1
+
+/*
+ * One driver's callback, in nonpaged memory of that driver, which sets event and context.
+ * event is called for every event of the SMC, with the number as the SMC gives it, at
+ * DISPATCH_LEVEL and under a spin lock: it must be short, and must not wait, send the SMC
+ * driver a request, or add or remove a listener. To read keys it queues a work item. Events
+ * are not kept: one that came before the listener was added is not told.
+ */
+struct siliconnt_smc_listener {
+    LIST_ENTRY link; /* the SMC driver's */
+    void (*event)(PVOID context, ULONG number);
+    PVOID context;
+};
+
+/*
+ * Both take header.Context first, and run at up to DISPATCH_LEVEL. Once remove_listener()
+ * has returned, the callback is not running and is not called again. Every listener is
+ * removed before the target is closed.
+ */
+struct siliconnt_smc_events {
+    INTERFACE header;
+    void (*add_listener)(PVOID context, struct siliconnt_smc_listener *listener);
+    void (*remove_listener)(PVOID context, struct siliconnt_smc_listener *listener);
 };
 
 #endif

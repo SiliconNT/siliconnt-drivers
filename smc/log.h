@@ -17,6 +17,9 @@ enum smc_log_counter {
     SMC_LC_IRQS,          /* mailbox interrupts that found messages */
     SMC_LC_WRITES,        /* keys written and answered with result 0 */
     SMC_LC_WRITES_FAILED, /* key writes that ended any other way */
+    SMC_LC_READS,         /* keys read */
+    SMC_LC_KEYS_MISSING,  /* commands answered "no such key" */
+    SMC_LC_EVENTS,        /* events given to the listeners */
     SMC_LC_RTKIT_IGNORED, /* coproc_rtkit's counts (latest) */
     SMC_LC_RTKIT_REFUSED,
     SMC_LC_MBOX_LOST,

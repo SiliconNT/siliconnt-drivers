@@ -8,7 +8,8 @@
  * shared area first. The SMC answers each command with one message: result in bits 7..0
  * (0 is success), the command's id in bits 15..12. A value read is in bits 63..32 of the
  * answer when it has up to 4 bytes, else in the shared area. Notifications (type 0x18) come
- * at any time. The answer to INITIALIZE is the address of the shared area.
+ * at any time while the key NTAP is 1, the event's number in bits 63..32. The answer to
+ * INITIALIZE is the address of the shared area.
  *
  * GET_KEY_INFO has size 0 and leaves SMC_INFO_BYTES bytes in the shared area: the size of
  * the key's value, its type (four characters) and its flags (SiliconNT findings/0259, 0260).
@@ -45,7 +46,8 @@ uint64_t smc_msg_command(uint8_t type, uint32_t key, uint32_t size, uint8_t id);
 uint8_t smc_msg_type(uint64_t msg);   /* SMC_MSG_NOTIFICATION or an answer */
 uint8_t smc_msg_result(uint64_t msg); /* an answer's result: 0 is success */
 uint8_t smc_msg_id(uint64_t msg);
-uint32_t smc_msg_value(uint64_t msg); /* the value read, its first byte in bits 7..0 */
+uint32_t smc_msg_value(uint64_t msg); /* the value read, its first byte in bits 7..0; or a
+                                         notification's event number */
 
 /* The key's type; the first character is in the top byte, as in a key. */
 uint32_t smc_info_type(const uint8_t info[SMC_INFO_BYTES]);

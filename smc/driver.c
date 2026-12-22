@@ -48,7 +48,7 @@
 
 #define SMC_KEY_NTAP 0x4e544150u /* 1: the SMC sends notifications; 0: it does not */
 #define SMC_KEY_BPCC 0x42504343u /* high byte: how many battery packs there are */
-#define SMC_KEY_B0AV 0x42304156u /* the battery's voltage */
+#define SMC_KEY_BNCB 0x424e4342u /* how many cells the battery has */
 
 DRIVER_INITIALIZE DriverEntry;
 static EVT_WDF_DRIVER_UNLOAD smc_unload;
@@ -470,23 +470,22 @@ static void smc_internal_ioctl(WDFQUEUE queue, WDFREQUEST request, size_t out_le
 
 /*
  * Reports the battery's device, or that there is none. BPCC has the number of battery packs;
- * older SMC firmware does not have it, and there a battery is taken to be present when the
- * SMC has its voltage, a key that only laptops have (SiliconNT findings/0310). When the SMC
- * does not say, what was reported before stays.
+ * older SMC firmware does not have it, and there BNCB, the number of battery cells, tells, as
+ * in macOS 12.3 (SiliconNT findings/0310). Without either key there is no battery. When the
+ * SMC does not say, what was reported before stays.
  */
 static void report_battery(WDFDEVICE device)
 {
     PSMC_DEVICE d = smc_get(device);
     WDFCHILDLIST children = WdfFdoGetDefaultChildList(device);
     WDF_CHILD_IDENTIFICATION_DESCRIPTION_HEADER battery;
-    struct siliconnt_smc_value packs;
-    struct siliconnt_smc_key_info voltage;
-    NTSTATUS status = smc_read_key(d, SMC_KEY_BPCC, &packs);
-    bool present = NT_SUCCESS(status) && packs.data[1] != 0;
+    struct siliconnt_smc_value count;
+    NTSTATUS status = smc_read_key(d, SMC_KEY_BPCC, &count);
+    bool present = NT_SUCCESS(status) && count.data[1] != 0;
 
     if (status == STATUS_OBJECT_NAME_NOT_FOUND) {
-        status = smc_key_info(d, SMC_KEY_B0AV, &voltage);
-        present = NT_SUCCESS(status);
+        status = smc_read_key(d, SMC_KEY_BNCB, &count);
+        present = NT_SUCCESS(status) && count.data[0] != 0;
     }
     if (!NT_SUCCESS(status) && status != STATUS_OBJECT_NAME_NOT_FOUND) {
         smc_log("battery: the SMC does not say (0x%08x)", status);

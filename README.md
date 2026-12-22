@@ -8,10 +8,11 @@ the SiliconNT repository (`docs/design/`).
 | Directory | Device | Driver |
 |---|---|---|
 | `ans/` | Internal disk controller, `ACPI\SLNT0001` | Storport miniport. It starts the controller's coprocessor, shows every namespace to Windows as a disk, reads, writes, flushes and deallocates, and answers SCSI and NVMe pass-through requests as Windows's own NVMe driver does. After a command times out, it brings the controller down and up again. For a crash dump, a second copy of the driver brings the controller down and up again by polling and writes through it. Hibernation is not supported. |
-| `smc/` | System Management Controller (SMC), `ACPI\SLNT0003` | KMDF function driver, demand-start. Windows starts it before `mtp.sys` because the firmware's MTP0 node names SMC0 in `_DEP`. It starts the SMC's coprocessor and quiesces it when the device stops, including at shutdown. Other kernel-mode drivers write SMC keys through its device interface (`smc_ioctl.h`). |
+| `smc/` | System Management Controller (SMC), `ACPI\SLNT0003` | KMDF function driver, demand-start. Windows starts it before `mtp.sys` because the firmware's MTP0 node names SMC0 in `_DEP`. It starts the SMC's coprocessor and quiesces it when the device stops, including at shutdown. Other kernel-mode drivers read and write SMC keys, and get the SMC's events, through its device interface. When the machine has a battery, it reports a child device for `battery/`. |
+| `battery/` | Internal battery, `SILICONNT\SMC_BATTERY`, the child device of `smc/` | KMDF function driver and miniport of Windows's battery class driver, `battc.sys`. It gives Windows the battery's charge, state and information, and says when the charger is too weak. It reads all of it from the SMC's keys. |
 | `mtp/` | Internal keyboard and trackpad, behind the MTP coprocessor, `ACPI\SLNT0002` | KMDF lower filter under Windows's `mshidkmdf`. It starts the MTP, or takes over an MTP that an earlier copy of the driver left running, and gives Windows one HID device: keyboard, consumer control, precision touchpad, its configuration, and a mouse. When the device stops, the MTP keeps running with its buffers. The trackpad needs two files from the boot disk and the SMC driver; without them only the keyboard works. |
 
-`coproc/` is not a driver. It holds the code that the drivers share for Apple's coprocessors: the control register and mailbox (`asc.c`) and the RTKit protocol (`rtkit.c`), rewritten from m1n1 v1.9.9's MIT files (`LICENSE.m1n1`). These two are plain C with no operating system in them. Each driver, and the firmware, implements `coproc_env.h` for them. The caller makes the buffers the coprocessor asks for and talks to the coprocessor's application endpoints (`rtkit.h`). `acpi_dsd.c` reads a node's `_DSD`, where the firmware names each register range and interrupt line; all three drivers use it. `memlog.c` is the log that `smc/` and `mtp/` keep in memory; it runs only in the Windows kernel.
+`coproc/` is not a driver. It holds the code that the drivers share for Apple's coprocessors: the control register and mailbox (`asc.c`) and the RTKit protocol (`rtkit.c`), rewritten from m1n1 v1.9.9's MIT files (`LICENSE.m1n1`). These two are plain C with no operating system in them. Each driver, and the firmware, implements `coproc_env.h` for them. The caller makes the buffers the coprocessor asks for and talks to the coprocessor's application endpoints (`rtkit.h`). `acpi_dsd.c` reads a node's `_DSD`, where the firmware names each register range and interrupt line; `ans/`, `smc/` and `mtp/` use it. `memlog.c` is the log that `smc/`, `mtp/` and `battery/` keep in memory; it runs only in the Windows kernel.
 
 `ans/` in more detail:
 
@@ -40,6 +41,27 @@ the SiliconNT repository (`docs/design/`).
 | `mtp/hid/` | The translation into HID: the report descriptor, the keyboard and its Fn key, and the trackpad's frames as touchpad or mouse reports. |
 | `mtp/log.c` | The driver's log, the way the disk driver keeps its own (see below). |
 | `mtp/test/` | The host test of `dsd.c`, `proto.c`, `fwfile.c`, `dart.c` and `hid/`. |
+
+`smc/` in more detail:
+
+| Path | What |
+|---|---|
+| `smc/smc_ioctl.h` | What the driver offers other kernel-mode drivers. Requests give a key's information, read a key and write one. A query interface calls the caller back for every event of the SMC. |
+| `smc/client.c` | The requests as functions. `mtp/` and `battery/` build it in. |
+| `smc/driver.c` | KMDF entry points, commands to the SMC and their answers, the events, and the battery's child device. |
+| `smc/proto.c` | The SMC's messages, and the byte order of a value. |
+| `smc/env_kmdf.c` | The environment of `coproc/` on Windows. |
+| `smc/test/` | The host test of `proto.c`. |
+
+`battery/` in more detail:
+
+| Path | What |
+|---|---|
+| `battery/driver.c` | KMDF entry points, the registration with `battc.sys`, the SMC's events and the timer. |
+| `battery/query.c` | Answers `battc.sys` from the SMC's keys, and reads what `charger.c` needs. |
+| `battery/keys.c` | What the keys' values and the SMC's events mean, and what Windows is told of them. |
+| `battery/charger.c` | Whether the charger is too weak. |
+| `battery/test/` | The host test of `keys.c` and `charger.c`. |
 
 The drivers are test-signed. A machine runs them only with test signing turned on in its
 boot configuration; the SiliconNT boot disk does that.
@@ -96,8 +118,16 @@ Output, all under `out\` (deleted and remade by every build):
 | `out\ans\` | The disk driver package: `ans.sys` (signature embedded), `ans.inf`, `ans.cat` (signed) |
 | `out\smc\` | The SMC driver package: `smc.sys`, `smc.inf`, `smc.cat`, likewise |
 | `out\mtp\` | The keyboard and trackpad driver package: `mtp.sys`, `mtp.inf`, `mtp.cat`, likewise |
+| `out\battery\` | The battery driver package: `battery.sys`, `battery.inf`, `battery.cat`, likewise |
 | `out\siliconnt-test.cer` | The certificate the packages are signed with |
 | `out\build\` | Intermediate files, the `.pdb` files, the MSBuild logs |
+
+Windows has a `battery.inf` of its own. To install the battery driver, give `pnputil` the
+full path of this one, and don't run it from the folder that holds the file:
+
+```powershell
+pnputil /add-driver C:\drivers\battery\battery.inf /install
+```
 
 To look at the result, with the EWDK mounted (here as `G:`):
 
@@ -119,8 +149,9 @@ filter, `_DSD` parser and formatter (`out\test\host_test.exe`) with the EWDK's c
 (x64, AddressSanitizer). The test prints one line per test and a summary; the script
 ends with `Host test passed`. The core (`ans/core/`) talks to the hardware and has no
 host test: it is tested on a Mac. The same script builds and runs the MTP driver's host
-test (`out\test\mtp_host_test.exe`), which tests only the parts that do not touch the
-hardware. The SMC driver has no host test.
+test (`out\test\mtp_host_test.exe`), the SMC driver's (`out\test\smc_host_test.exe`) and
+the battery driver's (`out\test\battery_host_test.exe`), which test only the parts that do
+not touch the hardware.
 
 ## The `ans` log
 
@@ -138,6 +169,19 @@ holds the disk's serial number or anything read from the disk.
 layout is at the top of `mtp/log.h`. The memory is taken when the driver loads and given
 back when it unloads, unless a start of the device failed meanwhile. With a debugger it
 is `dx *mtp!g_mtp_log`. The log never holds the keys typed or where the trackpad was touched.
+
+## The `smc` log
+
+`smc.sys` keeps its log the same way as `mtp.sys`, in pages that start with
+`SiliconNTsmcLog1`; the counters are in `smc/log.h`. Every event of the SMC has a line. With
+a debugger it is `dx *smc!g_coproc_memlog`.
+
+## The `bat` log
+
+`battery.sys` keeps its log the same way as `mtp.sys`, in pages that start with
+`SiliconNTbatLog1`; the counters are in `battery/log.h`. A line is written when the battery's
+power state, its full capacity or its charger changes, and when something fails. With a
+debugger it is `dx *battery!g_coproc_memlog`.
 
 ## License
 

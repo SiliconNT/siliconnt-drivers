@@ -13,7 +13,8 @@
                  tables, and its translation to HID (mtp\dsd.c, proto.c, fwfile.c, dart.c,
                  hid\*.c)
       smc\test   the SMC driver's messages and values (smc\proto.c)
-      battery\test  what the battery keys' values mean, and what Windows is told (battery\keys.c)
+      battery\test  what the battery keys' values mean, what Windows is told, and when a
+                 charger is too weak (battery\keys.c, charger.c)
     The first two also build in the _DSD reader the drivers share (coproc\acpi_dsd.c).
     Nothing else is installed or used.
 
@@ -80,8 +81,8 @@ cl /nologo /std:c11 /W4 /WX /O1 /Zi /fsanitize=address /Fo"$mobj\\" /Fd"$mobj\\"
 echo === host test of the SMC driver's messages and values (x64, AddressSanitizer)
 cl /nologo /std:c11 /W4 /WX /O1 /Zi /fsanitize=address /Fo"$sobj\\" /Fd"$sobj\\" /Fe"$sexe" "$smc\proto.c" "$smc\test\host_test.c" >"$sobj\cl.log" || (type "$sobj\cl.log" & exit /b 1)
 "$sexe" || exit /b 1
-echo === host test of the battery driver's keys, status and information (x64, AddressSanitizer)
-cl /nologo /std:c11 /W4 /WX /O1 /Zi /fsanitize=address /Fo"$bobj\\" /Fd"$bobj\\" /Fe"$bexe" "$battery\keys.c" "$battery\test\host_test.c" >"$bobj\cl.log" || (type "$bobj\cl.log" & exit /b 1)
+echo === host test of the battery driver's keys, status, information and charger (x64, AddressSanitizer)
+cl /nologo /std:c11 /W4 /WX /O1 /Zi /fsanitize=address /Fo"$bobj\\" /Fd"$bobj\\" /Fe"$bexe" "$battery\keys.c" "$battery\charger.c" "$battery\test\host_test.c" >"$bobj\cl.log" || (type "$bobj\cl.log" & exit /b 1)
 "$bexe" || exit /b 1
 "@ | Set-Content -LiteralPath $cmdFile -Encoding Ascii
     Invoke-Checked 'cmd.exe' @('/d', '/c', $cmdFile)

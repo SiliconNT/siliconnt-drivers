@@ -471,7 +471,7 @@ static void smc_internal_ioctl(WDFQUEUE queue, WDFREQUEST request, size_t out_le
 /*
  * Reports the battery's device, or that there is none. BPCC has the number of battery packs;
  * older SMC firmware does not have it, and there BNCB, the number of battery cells, tells, as
- * in macOS 12.3 (SiliconNT findings/0310). Without either key there is no battery. When the
+ * in macOS 12.3 (SiliconNT findings/0539). Without either key there is no battery. When the
  * SMC does not say, what was reported before stays.
  */
 static void report_battery(WDFDEVICE device)

@@ -81,8 +81,8 @@ static void test_strings(void)
 
 static void test_changes(void)
 {
-    CHECK(!bat_capacity_changed(60000, 60000) && !bat_capacity_changed(60000, 60599));
-    CHECK(bat_capacity_changed(60000, 60600) && bat_capacity_changed(60000, 59400));
+    CHECK(!bat_capacity_changed(60000, 60000) && !bat_capacity_changed(60000, 62999));
+    CHECK(bat_capacity_changed(60000, 63000) && bat_capacity_changed(60000, 57000));
     CHECK(!bat_capacity_changed(60000, BATTERY_UNKNOWN_CAPACITY));
     CHECK(bat_event(0x71010000) && bat_event(0x710b0001));
     CHECK(!bat_event(0x71040000) && !bat_event(0x70010000));

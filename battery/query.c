@@ -56,7 +56,7 @@ static NTSTATUS read_full_capacity(PBAT_DEVICE d, ULONG *full)
 }
 
 /*
- * Reads the full capacity again. From 1% of difference on, the new one and a new tag take the
+ * Reads the full capacity again. From 5% of difference on, the new one and a new tag take the
  * place of the old ones, and Windows is notified: it then asks for everything again.
  */
 static NTSTATUS update_capacity_and_tag(PBAT_DEVICE d)
@@ -281,7 +281,7 @@ static NTSTATUS read_charger(PBAT_DEVICE d, struct charger_readings *r)
     struct number_key tier = {0, &r->tier};
     NTSTATUS status = read_numbers(d, keys, ARRAYSIZE(keys));
 
-    if (!NT_SUCCESS(status) || r->port == KEY_UNKNOWN)
+    if (!NT_SUCCESS(status) || r->port < 0) /* not known, or -1: no adapter */
         return status;
     tier.key = 'D0pt' + ((ULONG)r->port << 16);
     return read_numbers(d, &tier, 1);

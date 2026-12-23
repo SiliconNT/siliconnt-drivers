@@ -59,7 +59,7 @@ BOOLEAN bat_capacity_changed(ULONG given, ULONG now)
 {
     ULONGLONG difference = now > given ? now - given : given - now;
 
-    return now != BATTERY_UNKNOWN_CAPACITY && difference * 100 >= given;
+    return now != BATTERY_UNKNOWN_CAPACITY && difference * 20 >= given;
 }
 
 BOOLEAN bat_event(ULONG number)

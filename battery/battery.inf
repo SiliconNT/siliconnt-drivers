@@ -13,7 +13,7 @@ Class       = Battery
 ClassGuid   = {72631E54-78A4-11D0-BCF7-00AA00B7B32A}
 Provider    = %SiliconNT%
 CatalogFile = battery.cat
-DriverVer   = 12/21/2026,0.1.0.0
+DriverVer   = 12/22/2026,0.2.0.0
 PnpLockdown = 1
 
 [SourceDisksNames]

@@ -34,7 +34,7 @@ ULONG bat_energy(LONGLONG mah, LONGLONG cells);
 
 /*
  * Whether Windows has to be given the full capacity now in place of the one it has, both in
- * mWh: from 1% of difference on. Not when the present one is unknown.
+ * mWh: from 5% of difference on. Not when the present one is unknown.
  */
 BOOLEAN bat_capacity_changed(ULONG given, ULONG now);
 
